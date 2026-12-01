@@ -3,19 +3,19 @@ const mongoose = require("mongoose");
 const UnifiedContent = require("../../models/kokohor/UnifiedContent");
 
 /**
- * Share links + app/universal-link plumbing for https://kokokorcircle.com
+ * Share links + app/universal-link plumbing for https://kokohorcircle.com
  *
  *   GET /post/:id                          landing page (opens the app, store fallback)
  *   GET /api/v1/share/post/:id             public preview JSON (public posts only)
  *   GET /.well-known/assetlinks.json       Android App Links verification
  *   GET /.well-known/apple-app-site-association   iOS Universal Links
  *
- * For these to work, kokokorcircle.com (or the paths above) must be served
+ * For these to work, kokohorcircle.com (or the paths above) must be served
  * by this server — e.g. point the domain at it, or proxy /post/* and
  * /.well-known/* to it from the landing site.
  *
  * Env:
- *   SHARE_BASE_URL                 default https://kokokorcircle.com
+ *   SHARE_BASE_URL                 default https://kokohorcircle.com
  *   ANDROID_PACKAGE                default com.kokohor.app
  *   ANDROID_SHA256_FINGERPRINTS    comma-separated SHA-256 signing cert fingerprints
  *                                  (Play Console → App integrity → App signing)
@@ -25,7 +25,7 @@ const UnifiedContent = require("../../models/kokohor/UnifiedContent");
  */
 const router = express.Router();
 
-const BASE = (process.env.SHARE_BASE_URL || "https://kokokorcircle.com").replace(/\/$/, "");
+const BASE = (process.env.SHARE_BASE_URL || "https://kokohorcircle.com").replace(/\/$/, "");
 const ANDROID_PACKAGE = process.env.ANDROID_PACKAGE || "com.kokohor.app";
 const IOS_BUNDLE_ID = process.env.IOS_BUNDLE_ID || "com.kokohor.app";
 const PLAY_STORE_URL =
@@ -126,17 +126,32 @@ ${image ? `<img src="${esc(image)}" alt="">` : ""}
 </body></html>`);
 });
 
+// Android App Links verification + credential sharing (Play Console).
 router.get("/.well-known/assetlinks.json", (req, res) => {
   const fingerprints = (process.env.ANDROID_SHA256_FINGERPRINTS || "")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  res.json([
-    {
-      relation: ["delegate_permission/common.handle_all_urls"],
-      target: { namespace: "android_app", package_name: ANDROID_PACKAGE, sha256_cert_fingerprints: fingerprints },
-    },
-  ]);
+  if (!fingerprints.length) {
+    console.warn("[shareLinks] ANDROID_SHA256_FINGERPRINTS is empty — Android App Links can't verify.");
+  }
+  // Must be served as-is: HTTPS, status 200, application/json, no redirect.
+  res.set("Cache-Control", "public, max-age=3600");
+  res.type("application/json").send(
+    JSON.stringify([
+      {
+        relation: [
+          "delegate_permission/common.handle_all_urls",
+          "delegate_permission/common.get_login_creds",
+        ],
+        target: {
+          namespace: "android_app",
+          package_name: ANDROID_PACKAGE,
+          sha256_cert_fingerprints: fingerprints,
+        },
+      },
+    ])
+  );
 });
 
 router.get(["/.well-known/apple-app-site-association", "/apple-app-site-association"], (req, res) => {

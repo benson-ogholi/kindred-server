@@ -86,6 +86,9 @@ const CommentSchema = new mongoose.Schema(
     text: { type: String, required: true, trim: true },
     // Self-reference for one level (or more, if the client wants) of threaded replies.
     parent: { type: mongoose.Schema.Types.ObjectId, default: null },
+    // Users @mentioned in this comment's text (notified + granted access to
+    // the post, even if they weren't already able to see it).
+    mentions: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
     isDeleted: { type: Boolean, default: false },
   },
   { timestamps: true }
@@ -117,6 +120,11 @@ const UnifiedContentSchema = new mongoose.Schema(
     // not here, since Mongoose path validators can't easily see sibling
     // array length requirements cleanly alongside conditional-required.
     familyGroupIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "Family" }],
+
+    // Users @mentioned directly in the post body — notified, and always
+    // allowed to view the post even if its visibility would otherwise hide
+    // it from them (same idea as being added to familyGroupIds).
+    mentions: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
 
     // ---- Common display fields (not every type uses every field) ----
     title: { type: String, trim: true },
@@ -150,6 +158,14 @@ const UnifiedContentSchema = new mongoose.Schema(
     originFamily: { type: mongoose.Schema.Types.ObjectId, ref: "Family", default: null },
 
     isRead: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+
+    // Edit/delete-for-everyone are allowed only within 1 hour of posting
+    // (checked in the controller against `createdAt`); this just records
+    // that an edit happened.
+    editedAt: { type: Date, default: null },
+    // "Ignore"/"delete for me" — hidden from these users' own feeds, any
+    // time, no window. Content stays live for everyone else.
+    hiddenFor: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
   },
   { timestamps: true }
 );

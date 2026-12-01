@@ -1,65 +1,121 @@
 const B2 = require("backblaze-b2");
+const crypto = require("crypto");
+const path = require("path");
 
-const applicationKeyId = "005d9f00d16e3ab0000000001";
-const applicationKey = "K00565ncxQxMwU30n+xNn2v+UnMSbMI";
-const bucketId = "8d291fe010fd01e69eb30a1b";
-const bucketName = "production-development";
+/**
+ * Uploads a file to Backblaze B2 and returns its public URL.
+ *
+ * Config comes from env (set these on Render, then rotate the old key that
+ * was committed in this file):
+ *   B2_KEY_ID, B2_APPLICATION_KEY, B2_BUCKET_ID, B2_BUCKET_NAME
+ * The bucket must be PUBLIC ("allPublic") for the returned URL to load in
+ * the app; a private bucket returns 401 for every image.
+ *
+ * Fixes for images that were saved but never showed:
+ *  - The download host is taken from B2's authorize response
+ *    (e.g. https://f005.backblazeb2.com) instead of being hard-coded.
+ *  - Every file gets a unique name. The app sends several photos called
+ *    "image.jpg" in the same millisecond; the old `${Date.now()}_image.jpg`
+ *    name collided, so all of a post's images pointed at the same file.
+ *  - The real content type is stored, so images aren't served as
+ *    application/octet-stream.
+ *  - Authorization is cached (it was redone for every single file, which is
+ *    slow — a post with a few photos could exceed the app's request timeout).
+ */
+const LEGACY = {
+  keyId: "005d9f00d16e3ab0000000001",
+  key: "K00565ncxQxMwU30n+xNn2v+UnMSbMI",
+  bucketId: "8d291fe010fd01e69eb30a1b",
+  bucketName: "production-development",
+};
+const cfg = {
+  keyId: process.env.B2_KEY_ID || LEGACY.keyId,
+  key: process.env.B2_APPLICATION_KEY || LEGACY.key,
+  bucketId: process.env.B2_BUCKET_ID || LEGACY.bucketId,
+  bucketName: process.env.B2_BUCKET_NAME || LEGACY.bucketName,
+};
+if (!process.env.B2_KEY_ID) {
+  console.warn("[B2] B2_KEY_ID not set — using the key committed in utils/uploadToBackblaze.js. Set env vars and rotate it.");
+}
 
-async function uploadToBackblaze(fileBuffer, originalName, folder = "uploads") {
-  console.log(`🚀 [B2 Start]: Preparing upload for "${originalName}" into folder "${folder}"`);
+const AUTH_TTL_MS = 20 * 60 * 60 * 1000; // B2 tokens last 24h
+let auth = null; // { b2, downloadUrl, at }
+let authPromise = null;
 
+async function getAuth(force = false) {
+  if (!force && auth && Date.now() - auth.at < AUTH_TTL_MS) return auth;
+  if (!force && authPromise) return authPromise;
+  authPromise = (async () => {
+    const b2 = new B2({ applicationKeyId: cfg.keyId, applicationKey: cfg.key });
+    const res = await b2.authorize();
+    auth = { b2, downloadUrl: res.data.downloadUrl, at: Date.now() };
+    return auth;
+  })().finally(() => {
+    authPromise = null;
+  });
+  return authPromise;
+}
+
+const EXT_BY_TYPE = {
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/png": ".png",
+  "image/webp": ".webp",
+  "image/heic": ".heic",
+  "image/heif": ".heif",
+  "image/gif": ".gif",
+  "audio/m4a": ".m4a",
+  "audio/mp4": ".m4a",
+  "audio/x-m4a": ".m4a",
+  "audio/mpeg": ".mp3",
+  "audio/aac": ".aac",
+  "video/mp4": ".mp4",
+};
+
+function uniqueFileName(folder, originalName, contentType) {
+  const base = path.basename(String(originalName || "file")).replace(/[^\w.\-]+/g, "_");
+  let ext = path.extname(base).toLowerCase();
+  if (!ext && contentType && EXT_BY_TYPE[contentType]) ext = EXT_BY_TYPE[contentType];
+  const stem = (path.basename(base, path.extname(base)) || "file").slice(0, 40);
+  const id = crypto.randomBytes(6).toString("hex");
+  return `${folder}/${Date.now()}_${id}_${stem}${ext}`;
+}
+
+async function uploadOnce(fileBuffer, fileName, contentType, forceAuth) {
+  const { b2, downloadUrl } = await getAuth(forceAuth);
+  const { data: uploadData } = await b2.getUploadUrl({ bucketId: cfg.bucketId });
+  const { data: uploaded } = await b2.uploadFile({
+    uploadUrl: uploadData.uploadUrl,
+    uploadAuthToken: uploadData.authorizationToken,
+    fileName,
+    data: fileBuffer,
+    mime: contentType || "b2/x-auto",
+  });
+  return `${downloadUrl}/file/${cfg.bucketName}/${uploaded.fileName}`;
+}
+
+async function uploadToBackblaze(fileBuffer, originalName, folder = "uploads", contentType) {
+  if (!fileBuffer || !fileBuffer.length) throw new Error("Backblaze Upload failed: empty file");
+  const fileName = uniqueFileName(folder, originalName, contentType);
   try {
-    const b2 = new B2({
-      applicationKeyId,
-      applicationKey,
-    });
-
-    // 1. Authorization
-    console.log("🔑 [B2 Step 1]: Authorizing...");
-    const authResponse = await b2.authorize();
-    console.log("✅ [B2 Step 1 Success]: Authorized. Allowed actions:", authResponse.data.allowed.capabilities);
-
-    // 2. Get Upload URL
-    console.log("🌐 [B2 Step 2]: Getting Upload URL...");
-    const { data: uploadData } = await b2.getUploadUrl({
-      bucketId,
-    });
-    console.log("✅ [B2 Step 2 Success]: Received Upload URL and Token.");
-
-    // 3. File Naming logic
-    const timestamp = Date.now();
-    const safeName = originalName.replace(/\s+/g, "_");
-    const fileName = `${folder}/${timestamp}_${safeName}`;
-    console.log(`📝 [B2 Logic]: Final FileName will be: ${fileName}`);
-
-    // 4. Actual Upload
-    console.log(`📤 [B2 Step 3]: Uploading ${fileBuffer.length} bytes...`);
-    const { data: uploadedData } = await b2.uploadFile({
-      uploadUrl: uploadData.uploadUrl,
-      uploadAuthToken: uploadData.authorizationToken,
-      fileName,
-      data: fileBuffer,
-    });
-
-    const finalUrl = `https://f005.backblazeb2.com/file/${bucketName}/${uploadedData.fileName}`;
-    console.log("🎯 [B2 Upload Complete]: Public URL:", finalUrl);
-
-    return finalUrl;
-
+    return await uploadOnce(fileBuffer, fileName, contentType, false);
   } catch (error) {
-    // Detailed Error Logging
-    console.error("❌ [B2 Fatal Error]:");
-    if (error.response) {
-      console.error("Status:", error.response.status);
-      console.error("B2 Error Code:", error.response.data.code);
-      console.error("B2 Error Message:", error.response.data.message);
-      console.error("Full Data:", JSON.stringify(error.response.data, null, 2));
-    } else {
-      console.error("Message:", error.message);
-      console.error("Stack:", error.stack);
+    // Expired token / busy upload pod: B2 says re-authorize and retry once.
+    const status = error?.response?.status;
+    if (status === 401 || status === 503 || status === 408 || !status) {
+      try {
+        return await uploadOnce(fileBuffer, fileName, contentType, true);
+      } catch (retryErr) {
+        error = retryErr;
+      }
     }
-    
-    throw new Error(`Backblaze Upload failed: ${error.message}`);
+    console.error(
+      "❌ [B2] upload failed:",
+      error?.response?.status || "",
+      error?.response?.data?.code || "",
+      error?.response?.data?.message || error.message
+    );
+    throw new Error(`Backblaze Upload failed: ${error?.response?.data?.message || error.message}`);
   }
 }
 

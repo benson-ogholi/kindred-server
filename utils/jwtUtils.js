@@ -13,7 +13,9 @@ const JWT_SECRET =
 if (!process.env.JWT_SECRET) {
   console.error("⚠️ [jwtUtils] JWT_SECRET is not set — using an insecure dev secret. Set it before deploying.");
 }
-const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "7d";
+// Up to 1 year by default so people aren't logged out of the app; override
+// with JWT_EXPIRES_IN in the environment if a shorter session is wanted.
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "365d";
 
 /**
  * Generate JWT Token

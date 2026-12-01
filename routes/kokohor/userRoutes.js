@@ -743,6 +743,8 @@ router.patch("/push-token", protect, async (req, res) => {
     }
 
     user.expoPushToken = expoPushToken;
+    const platform = String(req.body.platform || "").toLowerCase();
+    if (platform === "ios" || platform === "android") user.pushPlatform = platform;
     await user.save();
 
     res.status(200).json({
@@ -753,6 +755,236 @@ router.patch("/push-token", protect, async (req, res) => {
   } catch (error) {
     console.error("🔥 Update Expo Push Token Error:", error);
     res.status(500).json({ message: "Server error updating push token" });
+  }
+});
+
+// ==========================================
+// 📌 PIN / UNPIN CHATS (max 3)
+// ==========================================
+router.post("/pin-chat", protect, async (req, res) => {
+  try {
+    const { chatId } = req.body;
+    if (!chatId) return res.status(400).json({ success: false, message: "chatId is required" });
+
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    const already = (user.pinnedChats || []).includes(chatId);
+    if (already) {
+      return res.status(200).json({ success: true, pinnedChats: user.pinnedChats });
+    }
+    if ((user.pinnedChats || []).length >= 3) {
+      return res.status(400).json({
+        success: false,
+        message: "You can only pin up to 3 chats. Unpin one to pin another.",
+      });
+    }
+    user.pinnedChats = [...(user.pinnedChats || []), chatId];
+    await user.save();
+    res.status(200).json({ success: true, pinnedChats: user.pinnedChats });
+  } catch (error) {
+    console.error("🔥 [POST /pin-chat] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+router.post("/unpin-chat", protect, async (req, res) => {
+  try {
+    const { chatId } = req.body;
+    if (!chatId) return res.status(400).json({ success: false, message: "chatId is required" });
+
+    const user = await User.findByIdAndUpdate(
+      req.user._id,
+      { $pull: { pinnedChats: chatId } },
+      { new: true }
+    );
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+    res.status(200).json({ success: true, pinnedChats: user.pinnedChats });
+  } catch (error) {
+    console.error("🔥 [POST /unpin-chat] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// ==========================================
+// ⭐ FAVORITES
+// ==========================================
+router.post("/favorite", protect, async (req, res) => {
+  try {
+    const { userId } = req.body;
+    if (!userId) return res.status(400).json({ success: false, message: "userId is required" });
+    const user = await User.findByIdAndUpdate(
+      req.user._id,
+      { $addToSet: { favoriteUserIds: userId } },
+      { new: true }
+    );
+    res.status(200).json({ success: true, favoriteUserIds: user.favoriteUserIds });
+  } catch (error) {
+    console.error("🔥 [POST /favorite] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+router.post("/unfavorite", protect, async (req, res) => {
+  try {
+    const { userId } = req.body;
+    if (!userId) return res.status(400).json({ success: false, message: "userId is required" });
+    const user = await User.findByIdAndUpdate(
+      req.user._id,
+      { $pull: { favoriteUserIds: userId } },
+      { new: true }
+    );
+    res.status(200).json({ success: true, favoriteUserIds: user.favoriteUserIds });
+  } catch (error) {
+    console.error("🔥 [POST /unfavorite] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// ==========================================
+// 🔒 CHAT LOCK (passcode over all chats, or just specific/family chats)
+// ==========================================
+router.post("/chat-lock/set", protect, async (req, res) => {
+  try {
+    const { passcode, mode, lockedChatIds } = req.body;
+    if (!passcode || String(passcode).length < 4) {
+      return res.status(400).json({ success: false, message: "Passcode must be at least 4 digits" });
+    }
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    user.chatLock = {
+      passcode: await bcrypt.hash(String(passcode), 10),
+      mode: mode === "specific" ? "specific" : "all",
+      lockedChatIds: mode === "specific" ? lockedChatIds || [] : [],
+      attempts: 0,
+      lockedUntil: null,
+    };
+    await user.save();
+    res.status(200).json({ success: true, message: "Chat lock enabled" });
+  } catch (error) {
+    console.error("🔥 [POST /chat-lock/set] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+router.post("/chat-lock/verify", protect, async (req, res) => {
+  try {
+    const { passcode } = req.body;
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    if (!user.chatLock?.passcode) {
+      return res.status(200).json({ success: true, locked: false });
+    }
+    if (user.chatLock.lockedUntil && new Date() < new Date(user.chatLock.lockedUntil)) {
+      const remainingMinutes = Math.ceil((new Date(user.chatLock.lockedUntil) - new Date()) / 60000);
+      return res.status(429).json({
+        success: false,
+        locked: true,
+        message: `Too many attempts. Try again in ${remainingMinutes} minutes.`,
+      });
+    }
+
+    const match = await bcrypt.compare(String(passcode || ""), user.chatLock.passcode);
+    if (!match) {
+      user.chatLock.attempts = (user.chatLock.attempts || 0) + 1;
+      if (user.chatLock.attempts >= 5) {
+        user.chatLock.lockedUntil = new Date(Date.now() + 15 * 60 * 1000);
+        user.chatLock.attempts = 0;
+      }
+      await user.save();
+      return res.status(400).json({ success: false, message: "Incorrect passcode" });
+    }
+
+    user.chatLock.attempts = 0;
+    user.chatLock.lockedUntil = null;
+    await user.save();
+    res.status(200).json({
+      success: true,
+      mode: user.chatLock.mode,
+      lockedChatIds: user.chatLock.lockedChatIds,
+    });
+  } catch (error) {
+    console.error("🔥 [POST /chat-lock/verify] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+router.post("/chat-lock/disable", protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+    user.chatLock = { passcode: "", mode: "all", lockedChatIds: [], attempts: 0, lockedUntil: null };
+    await user.save();
+    res.status(200).json({ success: true, message: "Chat lock disabled" });
+  } catch (error) {
+    console.error("🔥 [POST /chat-lock/disable] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// ==========================================
+// 🔄 CHAT RESET (Profile) — clears chat lock, pins and chat-specific
+// favorites/mutes without touching posts, families, or the account itself.
+// ==========================================
+router.post("/chat-reset", protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    user.chatLock = { passcode: "", mode: "all", lockedChatIds: [], attempts: 0, lockedUntil: null };
+    user.pinnedChats = [];
+    user.favoriteUserIds = [];
+    await user.save();
+
+    res.status(200).json({ success: true, message: "Chat settings have been reset." });
+  } catch (error) {
+    console.error("🔥 [POST /chat-reset] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// ==========================================
+// ✅ IDENTITY VERIFICATION (profile badge)
+// ==========================================
+router.post("/verification/submit", protect, async (req, res) => {
+  try {
+    const { note } = req.body;
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    if (user.verificationStatus === "verified") {
+      return res.status(400).json({ success: false, message: "Account is already verified" });
+    }
+
+    user.verificationStatus = "pending";
+    user.verificationNote = String(note || "").slice(0, 500);
+    user.verificationSubmittedAt = new Date();
+    user.verificationRejectReason = "";
+    await user.save();
+
+    res.status(200).json({ success: true, verificationStatus: user.verificationStatus });
+  } catch (error) {
+    console.error("🔥 [POST /verification/submit] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// Toggle whether the verified badge actually shows (default: visible).
+router.patch("/verification/badge-visibility", protect, async (req, res) => {
+  try {
+    const { visible } = req.body;
+    const user = await User.findByIdAndUpdate(
+      req.user._id,
+      { verificationBadgeVisible: visible !== false },
+      { new: true }
+    );
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+    res.status(200).json({ success: true, verificationBadgeVisible: user.verificationBadgeVisible });
+  } catch (error) {
+    console.error("🔥 [PATCH /verification/badge-visibility] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
   }
 });
 

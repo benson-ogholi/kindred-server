@@ -34,6 +34,13 @@ async function _deliver(message) {
     }
   }
   for (const ticket of tickets) {
+    if (ticket.status === "error") {
+      // e.g. InvalidCredentials = FCM / APNs keys not uploaded to Expo
+      // (eas credentials) — every push to that platform silently fails.
+      console.error(
+        `[pushService] push rejected (${ticket.details?.error || "unknown"}): ${ticket.message || ""}`
+      );
+    }
     if (ticket.status === "error" && ticket.details?.error === "DeviceNotRegistered") {
       // Token is dead — best-effort cleanup so we stop retrying it.
       await User.updateOne({ expoPushToken: message.to }, { $unset: { expoPushToken: "" } }).catch(() => {});
@@ -71,17 +78,36 @@ async function sendToUser(userId, { title, body, data = {}, priority = "high", c
  * still requires a real token and skips cleanly if there is none.
  */
 async function sendCallRingingPush(userId, data = {}, ttlSeconds = 40) {
-  const user = await User.findById(userId).select("expoPushToken").lean();
+  const user = await User.findById(userId).select("expoPushToken pushPlatform").lean();
   if (!user?.expoPushToken || !Expo.isExpoPushToken(user.expoPushToken)) return;
 
   const strData = {};
   Object.entries(data).forEach(([k, v]) => (strData[k] = String(v ?? "")));
 
+  if (user.pushPlatform === "ios") {
+    // iOS never wakes a closed app for a data-only push, so the call would
+    // never show. Send a visible, time-sensitive alert instead; tapping it
+    // opens the app, which picks the call up (app/_layout.tsx).
+    // (Full-screen CallKit ringing on iOS needs VoIP pushes via APNs.)
+    if (data.type === "call_cancelled") return; // can't retract an alert; it expires
+    const isVideo = data.callType === "video";
+    return _deliver({
+      to: user.expoPushToken,
+      title: isVideo ? "📹 Incoming video call" : "📞 Incoming call",
+      body: `${data.callerName || "Someone"} is calling you on Kokohor`,
+      sound: "default",
+      data: strData,
+      priority: "high",
+      interruptionLevel: "time-sensitive",
+      ttl: ttlSeconds,
+    });
+  }
+
   return _deliver({
     to: user.expoPushToken,
-    // Data-only so the client's background handler (not a visible banner)
-    // decides how to render the incoming-call UI, mirroring the original
-    // firebase "data-only" intent.
+    // Android: data-only and high priority, so the app's background task
+    // (src/services/Callbackground.ts, registered in index.js) wakes even
+    // when the app is closed and shows the full-screen ringing notification.
     data: strData,
     priority: "high",
     channelId: "kokohor_calls",

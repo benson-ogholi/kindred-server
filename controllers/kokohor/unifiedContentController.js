@@ -1,7 +1,7 @@
 const mongoose = require("mongoose");
 const UnifiedContent = require("../../models/kokohor/UnifiedContent");
 const Contribution = require("../../models/kokohor/Contribution");
-const { createFamilyNotifications } = require("../../utils/notificationHelper");
+const { createFamilyNotifications, notifyMentionedUsers } = require("../../utils/notificationHelper");
 const gamificationService = require("../../services/kokohor/gamificationService");
 const { uploadToBackblaze } = require("../../utils/uploadToBackblaze");
 const {
@@ -26,21 +26,38 @@ const io = (req) => req.app.get("io");
  * untouched via the `?? jsonImages` / `?? jsonVoiceNote` fallbacks.
  */
 async function uploadedMediaFields(req, type, jsonImages, jsonVoiceNote) {
-  if (!req.files) return { images: jsonImages, voiceNote: jsonVoiceNote };
+  // In a multipart request every non-file field is a string: existing images
+  // (kept when editing) arrive JSON-encoded. Accept both shapes, and plain
+  // URL strings, so nothing is dropped.
+  const toImageList = (v) => {
+    const parsed = parseJsonField(v, undefined);
+    if (parsed === undefined) return undefined;
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    return arr
+      .map((img) => (typeof img === "string" ? { url: img } : img))
+      .filter((img) => img && typeof img.url === "string" && /^https?:\/\//i.test(img.url));
+  };
+  const keptImages = toImageList(jsonImages);
+  const voiceFromJson = parseJsonField(jsonVoiceNote, undefined);
 
-  let images = jsonImages;
+  if (!req.files) return { images: keptImages, voiceNote: voiceFromJson };
+
+  let images = keptImages;
   if (req.files.images?.length) {
-    images = [];
-    for (const file of req.files.images) {
-      const url = await uploadToBackblaze(file.buffer, file.originalname, `feed/${type}/images`);
-      images.push({ url });
-    }
+    // Upload in parallel (one slow upload no longer delays the rest), keep
+    // the order the user picked them in, and add them after kept images.
+    const uploaded = await Promise.all(
+      req.files.images.map((file) =>
+        uploadToBackblaze(file.buffer, file.originalname, `feed/${type}/images`, file.mimetype)
+      )
+    );
+    images = [...(keptImages || []), ...uploaded.map((url) => ({ url }))];
   }
 
-  let voiceNote = jsonVoiceNote;
+  let voiceNote = voiceFromJson;
   if (req.files.voiceNote?.[0]) {
     const file = req.files.voiceNote[0];
-    const url = await uploadToBackblaze(file.buffer, file.originalname, `feed/${type}/voice-notes`);
+    const url = await uploadToBackblaze(file.buffer, file.originalname, `feed/${type}/voice-notes`, file.mimetype);
     voiceNote = { url, duration: Number(req.body.voiceDuration) || undefined };
   }
 
@@ -136,6 +153,7 @@ exports.create = async (req, res) => {
     // these two arrive JSON-encoded strings — see parseJsonField's comment.
     const meta = parseJsonField(req.body.meta, {});
     const familyGroupIdsInput = parseJsonField(req.body.familyGroupIds, []);
+    const mentionsInput = parseJsonField(req.body.mentions, []);
 
     if (!UnifiedContent.TYPES.includes(type) || UnifiedContent.SYSTEM_TYPES.includes(type)) {
       const allowed = UnifiedContent.TYPES.filter((t) => !UnifiedContent.SYSTEM_TYPES.includes(t));
@@ -160,6 +178,7 @@ exports.create = async (req, res) => {
       author: req.user._id,
       visibility,
       familyGroupIds: normalizeFamilyGroupIds({ visibility, family, familyGroupIds: familyGroupIdsInput }),
+      mentions: Array.isArray(mentionsInput) ? mentionsInput : [],
       title,
       body,
       images,
@@ -168,7 +187,7 @@ exports.create = async (req, res) => {
       meta,
     });
 
-    await content.populate("author", "firstName lastName profilePicture");
+    await content.populate("author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible");
 
     broadcast(req, "kokohor:feed:created", content);
 
@@ -189,6 +208,17 @@ exports.create = async (req, res) => {
         message: title || body || `A new ${type} was posted`,
         relatedId: content._id,
       }).catch((e) => console.error("[unifiedContent] notification failed:", e.message));
+    }
+
+    if (content.mentions?.length) {
+      const authorName = `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || "Someone";
+      notifyMentionedUsers(content.mentions, req.user._id, {
+        type: "MENTION",
+        title: `${authorName} mentioned you`,
+        message: title || body || "Tagged you in a post",
+        relatedId: content._id,
+        familyId: family,
+      }).catch(() => {});
     }
 
     res.status(201).json({ content });
@@ -224,7 +254,14 @@ exports.getFeed = async (req, res) => {
 
     const filter = {
       $and: [
-        { $or: [{ family: familyId }, { familyGroupIds: familyId }] },
+        {
+          $or: [
+            { family: familyId },
+            { familyGroupIds: familyId },
+            { mentions: req.user._id },
+            { "comments.mentions": req.user._id },
+          ],
+        },
         // A "message yourself" chat message (type: "message", meta.toSelf:
         // true) is only ever returned to its own author — everyone else's
         // feed fetch silently excludes it, same as a real private note
@@ -248,6 +285,8 @@ exports.getFeed = async (req, res) => {
     // Hide content from users I've blocked.
     const mod = await getModeration(req.user._id);
     if (mod.blockedUsers.size) filter.author = { $nin: [...mod.blockedUsers] };
+    // Hide content I "deleted for me" / ignored.
+    filter.hiddenFor = { $ne: req.user._id };
 
     const skip = (Number(page) - 1) * Number(limit);
     const [items, total] = await Promise.all([
@@ -255,8 +294,8 @@ exports.getFeed = async (req, res) => {
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(Number(limit))
-        .populate("author", "firstName lastName profilePicture")
-        .populate("originalAuthor", "firstName lastName profilePicture"),
+        .populate("author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible")
+        .populate("originalAuthor", "firstName lastName profilePicture verificationStatus verificationBadgeVisible"),
       UnifiedContent.countDocuments(filter),
     ]);
 
@@ -275,13 +314,14 @@ exports.getPublicFeed = async (req, res) => {
     const mod = await getModeration(req.user._id);
     if (mod.blockedUsers.size) filter.author = { $nin: [...mod.blockedUsers] };
     if (mod.blockedFamilies.size) filter.family = { $nin: [...mod.blockedFamilies] };
+    filter.hiddenFor = { $ne: req.user._id };
 
     const skip = (Number(page) - 1) * Number(limit);
     const items = await UnifiedContent.find(filter)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(Number(limit))
-      .populate("author", "firstName lastName profilePicture");
+      .populate("author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible");
 
     res.json({ items, page: Number(page), limit: Number(limit) });
   } catch (err) {
@@ -293,8 +333,8 @@ exports.getPublicFeed = async (req, res) => {
 exports.getOne = async (req, res) => {
   try {
     const content = await UnifiedContent.findById(req.params.id)
-      .populate("author", "firstName lastName profilePicture")
-      .populate("comments.author", "firstName lastName profilePicture");
+      .populate("author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible")
+      .populate("comments.author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible");
     if (!content) return res.status(404).json({ message: "Not found" });
 
     const allowed = await canViewContent(req.user._id, content);
@@ -316,6 +356,10 @@ exports.getOne = async (req, res) => {
 // Update / delete
 // --------------------------------------------------------------------------
 
+// Posts can be edited, or deleted for everyone, only within this long of
+// being posted (item 1: "allow editing or deleting a post within 1 hour").
+const EDIT_DELETE_WINDOW_MS = 60 * 60 * 1000;
+
 exports.update = async (req, res) => {
   try {
     const content = await UnifiedContent.findById(req.params.id);
@@ -323,6 +367,9 @@ exports.update = async (req, res) => {
 
     if (content.author.toString() !== req.user._id.toString()) {
       return res.status(403).json({ message: "Not authorized to edit this content" });
+    }
+    if (Date.now() - new Date(content.createdAt).getTime() > EDIT_DELETE_WINDOW_MS) {
+      return res.status(403).json({ message: "The 1-hour edit window for this post has passed." });
     }
 
     // Same JSON-string-field handling as create() — see parseJsonField.
@@ -355,6 +402,7 @@ exports.update = async (req, res) => {
       }
     }
 
+    content.editedAt = new Date();
     await content.save();
     broadcast(req, "kokohor:feed:updated", content);
     res.json({ content });
@@ -364,13 +412,34 @@ exports.update = async (req, res) => {
   }
 };
 
+/**
+ * DELETE /feed/:id?scope=everyone|me
+ *  - "everyone" (default, back-compat): author-only, hard delete, only
+ *    within the 1-hour window.
+ *  - "me": anyone who can see the post can hide it from their own feed,
+ *    any time — the post itself is untouched for everyone else.
+ */
 exports.remove = async (req, res) => {
   try {
+    const scope = req.query.scope === "me" || req.body?.scope === "me" ? "me" : "everyone";
     const content = await UnifiedContent.findById(req.params.id);
     if (!content) return res.status(404).json({ message: "Not found" });
 
+    if (scope === "me") {
+      const allowed = await canViewContent(req.user._id, content);
+      if (!allowed) return res.status(403).json({ message: "Not authorized" });
+      if (!content.hiddenFor.some((id) => id.toString() === req.user._id.toString())) {
+        content.hiddenFor.push(req.user._id);
+        await content.save();
+      }
+      return res.json({ message: "Hidden from your view" });
+    }
+
     if (content.author.toString() !== req.user._id.toString()) {
       return res.status(403).json({ message: "Not authorized to delete this content" });
+    }
+    if (Date.now() - new Date(content.createdAt).getTime() > EDIT_DELETE_WINDOW_MS) {
+      return res.status(403).json({ message: "The 1-hour delete window for this post has passed." });
     }
 
     await content.deleteOne();
@@ -388,7 +457,7 @@ exports.remove = async (req, res) => {
 
 exports.addComment = async (req, res) => {
   try {
-    const { text, parent = null } = req.body;
+    const { text, parent = null, mentions = [] } = req.body;
     if (!text) return res.status(400).json({ message: "text is required" });
 
     const content = await UnifiedContent.findById(req.params.id);
@@ -397,9 +466,23 @@ exports.addComment = async (req, res) => {
     const allowed = await canViewContent(req.user._id, content);
     if (!allowed) return res.status(403).json({ message: "Not authorized" });
 
-    content.comments.push({ author: req.user._id, text, parent });
+    // Default to notifying whoever is being replied to (the parent comment's
+    // author, or the post author for a top-level comment) even if the
+    // client didn't explicitly @mention them — same as the app's requirement.
+    const defaultTarget = parent
+      ? content.comments.id(parent)?.author
+      : content.author;
+    const mentionIds = Array.from(
+      new Set(
+        [...(Array.isArray(mentions) ? mentions : []), defaultTarget]
+          .filter(Boolean)
+          .map(String)
+      )
+    );
+
+    content.comments.push({ author: req.user._id, text, parent, mentions: mentionIds });
     await content.save();
-    await content.populate("comments.author", "firstName lastName profilePicture");
+    await content.populate("comments.author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible");
 
     const comment = content.comments[content.comments.length - 1];
     broadcast(req, "kokohor:feed:comment", { contentId: content._id, comment });
@@ -407,6 +490,15 @@ exports.addComment = async (req, res) => {
     gamificationService
       .award(req.user._id, "COMMENT", { relatedId: content._id, familyId: content.family, io: io(req) })
       .catch(() => {});
+
+    const commenterName = `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || "Someone";
+    notifyMentionedUsers(mentionIds, req.user._id, {
+      type: "MENTION",
+      title: parent ? `${commenterName} replied to your comment` : `${commenterName} commented on your post`,
+      message: text.slice(0, 140),
+      relatedId: content._id,
+      familyId: content.family,
+    }).catch(() => {});
 
     res.status(201).json({ comment });
   } catch (err) {
@@ -534,7 +626,7 @@ exports.repost = async (req, res) => {
       originFamily: original.originFamily || original.family,
     });
 
-    await repost.populate("author", "firstName lastName profilePicture");
+    await repost.populate("author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible");
     broadcast(req, "kokohor:feed:created", repost);
 
     gamificationService

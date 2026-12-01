@@ -192,4 +192,45 @@ async function createFamilyNotifications(familyId, senderId, data) {
 }
 
 // Export ONLY createFamilyNotifications
-module.exports = { createFamilyNotifications };
+/**
+ * Notify one or more @mentioned users directly (not a whole family) — an
+ * in-app Notification record each, plus a push if they have one enabled.
+ * Skips the sender (mentioning yourself is a no-op) and dedupes ids.
+ */
+async function notifyMentionedUsers(userIds, senderId, data) {
+  try {
+    const senderStr = String(senderId);
+    const ids = Array.from(new Set((userIds || []).map(String))).filter((id) => id !== senderStr);
+    if (!ids.length) return;
+
+    await Notification.insertMany(
+      ids.map((recipient) => ({
+        recipient,
+        familyId: data.familyId,
+        type: data.type || "MENTION",
+        title: data.title,
+        message: data.message,
+        relatedId: data.relatedId,
+        isRead: false,
+      }))
+    );
+
+    for (const userId of ids) {
+      // eslint-disable-next-line no-await-in-loop
+      await sendPushNotificationToUser(userId, {
+        title: data.title,
+        body: data.message,
+        router: data.router || "/family/chat",
+        data: {
+          type: data.type || "MENTION",
+          relatedId: data.relatedId ? String(data.relatedId) : "",
+          senderId: senderStr,
+        },
+      });
+    }
+  } catch (error) {
+    console.error("🔥 notifyMentionedUsers Error:", error);
+  }
+}
+
+module.exports = { createFamilyNotifications, notifyMentionedUsers };

@@ -102,6 +102,7 @@ const pru_verify = require("./routes/pr/pr.verify");
 
 // --- Unified content/feed (Phase 2: objective #2) + Gamification (objective #5) ---
 const unifiedContentRoutes = require("./routes/kokohor/unifiedContent.routes");
+const statusRoutes = require("./routes/kokohor/status.routes");
 const gamificationRoutes = require("./routes/kokohor/gamification.routes");
 const { registerFeedSocketHandlers } = require("./sockets/kokohor/feedSocket");
 const { registerGroupCallNamespace } = require("./sockets/kokohor/groupCallSocket");
@@ -159,8 +160,12 @@ app.use("/api/v1/families", familiesRoutes);
 // recommended path for new client work — see the Phase 3 notes for the
 // suggested deprecation path for the routes below.
 app.use("/api/v1/feed", unifiedContentRoutes);
+app.use("/api/v1/status", statusRoutes);
 app.use("/api/v1/calls", require("./routes/kokohor/callConfig"));
-// Share links / deep-link landing pages / .well-known (kokokorcircle.com)
+// Single-file uploads to Backblaze -> { url } (photos / voice notes for posts)
+app.use("/api/v1/uploads", require("./routes/kokohor/uploads"));
+app.use("/api/v1/connections", require("./routes/kokohor/connections"));
+// Share links / deep-link landing pages / .well-known (kokohorcircle.com)
 app.use(require("./routes/kokohor/shareLinks"));
 app.use("/api/v1/gamification", gamificationRoutes);
 app.use("/api/v1/features", featuresRoutes);
@@ -1878,6 +1883,20 @@ io.on("connection", (socket) => {
           },
         },
         {
+          $lookup: {
+            from: "contactrequests",
+            localField: "_id",
+            foreignField: "roomUuid",
+            as: "contactRequest",
+          },
+        },
+        {
+          $unwind: {
+            path: "$contactRequest",
+            preserveNullAndEmptyArrays: true,
+          },
+        },
+        {
           $project: {
             _id: 1,
             lastMessage: 1,
@@ -1902,6 +1921,14 @@ io.on("connection", (socket) => {
                   ],
                 },
                 "$latestSenderName",
+              ],
+            },
+            // Still an unanswered Message Request from the OTHER person to
+            // me — i.e. I'm not the one who sent it and it's not approved.
+            isRequest: {
+              $and: [
+                { $eq: ["$contactRequest.status", "pending"] },
+                { $ne: ["$contactRequest.initiatorId", userId] },
               ],
             },
           },

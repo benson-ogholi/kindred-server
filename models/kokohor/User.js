@@ -50,10 +50,30 @@ const userSchema = new mongoose.Schema(
       enum: ["ios", "android", "others"],
     },
     /* 🛡️ ACCOUNT STATUS & SECURITY */
+    // Email/OTP verification at signup — gates login (auth/login checks
+    // this). NOT the identity/trust "verified" badge below.
     isVerified: {
       type: Boolean,
       default: false,
     },
+    /* ✅ IDENTITY / TRUST VERIFICATION (the profile badge, distinct from
+     * the email-verification `isVerified` above) */
+    verificationStatus: {
+      type: String,
+      enum: ["unverified", "pending", "verified", "rejected"],
+      default: "unverified",
+      index: true,
+    },
+    verificationNote: { type: String, default: "" }, // applicant's own statement
+    verificationSubmittedAt: { type: Date, default: null },
+    verificationReviewedAt: { type: Date, default: null },
+    verificationRejectReason: { type: String, default: "" },
+    // Shown badge is a UI choice on top of being verified — lets a verified
+    // user hide it without losing verified status. Default visible.
+    verificationBadgeVisible: { type: Boolean, default: true },
+    // Device used on the most recent successful login (for "last seen on").
+    lastLoginDevice: { type: String, default: "" },
+    lastLoginAt: { type: Date, default: null },
     isOncall: {
       type: Boolean,
       default: false,
@@ -79,6 +99,13 @@ const userSchema = new mongoose.Schema(
       type: String,
       default: null,
       index: true,
+    },
+    // Platform of the device that owns expoPushToken ("ios" | "android").
+    // Decides how incoming-call pushes are sent (services/kokohor/pushService.js).
+    pushPlatform: {
+      type: String,
+      enum: ["ios", "android", null],
+      default: null,
     },
     isOnline: {
       type: Boolean,
@@ -152,6 +179,28 @@ const userSchema = new mongoose.Schema(
         until: { type: Date, required: true },
       },
     ],
+    // Statuses/Stories from these users/families no longer show in my
+    // active status bar — independent of blocking (content elsewhere from
+    // them still shows) and of snoozing (that's notifications, not stories).
+    mutedStatusUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    mutedStatusFamilies: [{ type: mongoose.Schema.Types.ObjectId, ref: "Family" }],
+
+    /* 📌 CHAT ORGANIZATION */
+    // 1-1 roomUuids or family _ids, pinned to the top of Inbox/Families.
+    // Capped at 3 — enforced in routes/kokohor/userRoutes.js, not here.
+    pinnedChats: [{ type: String }],
+    // Users marked as Favorites (separate from pinning).
+    favoriteUserIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+
+    /* 🔒 CHAT LOCK (separate from the app-opening `passcode` above) */
+    chatLock: {
+      passcode: { type: String, default: "" }, // bcrypt hash
+      mode: { type: String, enum: ["all", "specific"], default: "all" },
+      // roomUuids / family _ids that need the passcode when mode === "specific".
+      lockedChatIds: [{ type: String }],
+      attempts: { type: Number, default: 0 },
+      lockedUntil: { type: Date, default: null },
+    },
 
     /* 📂 RELATIONAL DATA (Heritage & Sanctuary) */
     savedFamilies: [
@@ -173,6 +222,10 @@ userSchema.set("toJSON", {
     }
     delete ret.password;
     delete ret.__v;
+    if (ret.chatLock) {
+      ret.chatLock.hasPasscode = !!ret.chatLock.passcode;
+      delete ret.chatLock.passcode;
+    }
     return ret;
   },
 });

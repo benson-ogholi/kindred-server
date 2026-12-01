@@ -106,6 +106,16 @@ async function canViewContent(userId, content) {
     return authorId === userId.toString();
   }
 
+  // @mentioned directly in the post, or in one of its comments — always
+  // allowed through, regardless of visibility, same as being invited in.
+  const uidStr = userId.toString();
+  const postMentions = (content.mentions || []).map((id) => (id?._id || id).toString());
+  if (postMentions.includes(uidStr)) return true;
+  const commentMentions = (content.comments || []).some((c) =>
+    (c.mentions || []).map((id) => (id?._id || id).toString()).includes(uidStr)
+  );
+  if (commentMentions) return true;
+
   // Restricted-audience system item (see utils/kokohor/familyActivity.js).
   if (Array.isArray(content.meta?.audience) && content.meta.audience.length) {
     const authorId = (content.author?._id || content.author || "").toString();

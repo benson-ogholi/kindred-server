@@ -30,8 +30,15 @@ const MessageSchema = new mongoose.Schema({
   },
   messageType: {
     type: String,
-    enum: ["text", "voice", "image", "video", "call"],
+    enum: ["text", "voice", "image", "video", "call", "gif"],
     default: "text",
+  },
+  // GIF messages reuse `imageuri` for the actual GIF url; this carries a
+  // static preview/thumbnail when the provider gives one (falls back to
+  // imageuri on the client when empty).
+  gifPreviewUrl: {
+    type: String,
+    default: "",
   },
   imageuri: {
     type: String,
@@ -64,6 +71,34 @@ const MessageSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
+  deliveredAt: { type: Date, default: null },
+  readAt: { type: Date, default: null },
+
+  // ---- Edit / delete (1-hour window, enforced in messageSocket.js) ----
+  editedAt: { type: Date, default: null },
+  // Soft "delete for everyone" — content is cleared, doc stays as a
+  // tombstone so the thread shows "This message was deleted".
+  deletedForEveryone: { type: Boolean, default: false },
+  // "Delete for me" — hidden from these users' own message list only,
+  // any time, no window. Still visible to the other party.
+  hiddenFor: [{ type: String }],
+
+  // ---- Reactions (emoji, one per user — re-reacting replaces it) ----
+  reactions: [
+    {
+      _id: false,
+      userId: { type: String, required: true },
+      emoji: { type: String, required: true },
+    },
+  ],
+
+  // ---- Reply-to-message ----
+  replyTo: {
+    messageUuid: { type: String },
+    preview: { type: String }, // short text/caption snapshot of the original
+    senderName: { type: String },
+  },
+
   receiverProfilePicture: {
     type: String,
     default: "",

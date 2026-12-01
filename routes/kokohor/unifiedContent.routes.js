@@ -12,11 +12,31 @@ const controller = require("../../controllers/kokohor/unifiedContentController")
 // (instead of a pre-uploaded URL) keep working unchanged against this
 // unified endpoint. A JSON request is untouched: multer only engages for
 // an actual multipart/form-data body.
-const upload = multer({ storage: multer.memoryStorage() });
-const uploadContentMedia = upload.fields([
-  { name: "images", maxCount: 5 },
+const MAX_IMAGES = 5;
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 }, // 15 MB per file
+});
+const multerFields = upload.fields([
+  { name: "images", maxCount: MAX_IMAGES },
   { name: "voiceNote", maxCount: 1 },
 ]);
+// Turn multer errors (too many photos, file too big) into a clear 400
+// instead of a generic server error with no post created.
+const uploadContentMedia = (req, res, next) =>
+  multerFields(req, res, (err) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError) {
+      const message =
+        err.code === "LIMIT_FILE_SIZE"
+          ? "One of the files is too large (max 15 MB)."
+          : err.code === "LIMIT_UNEXPECTED_FILE" || err.code === "LIMIT_FILE_COUNT"
+          ? `You can attach up to ${MAX_IMAGES} photos.`
+          : `Upload failed: ${err.message}`;
+      return res.status(400).json({ message });
+    }
+    return next(err);
+  });
 
 router.use(protect, checkStatus);
 

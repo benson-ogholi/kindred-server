@@ -262,6 +262,20 @@ router.post("/login", async (req, res) => {
       user.passcode = "";
     }
 
+    // 6. Auto-verify (identity badge) these accounts, every login and
+    // across account switches, regardless of what an earlier session did.
+    const AUTO_VERIFIED_EMAILS = ["bensonogholi@gmail.com", "ikennaibenemee@gmail.com"];
+    if (AUTO_VERIFIED_EMAILS.includes(email) && user.verificationStatus !== "verified") {
+      user.verificationStatus = "verified";
+      user.verificationReviewedAt = new Date();
+      user.verificationRejectReason = "";
+    }
+
+    // 7. Log the device used on this (latest) login.
+    const deviceLabel = String(req.body.deviceName || req.headers["user-agent"] || "Unknown device").slice(0, 200);
+    user.lastLoginDevice = deviceLabel;
+    user.lastLoginAt = new Date();
+
     await user.save();
 
     // 6. Successful login response
@@ -277,6 +291,10 @@ router.post("/login", async (req, res) => {
         lastName: user.lastName,
         expoPushToken: user.expoPushToken,
         notificationPreferences: user.notificationPreferences,
+        verificationStatus: user.verificationStatus,
+        verificationBadgeVisible: user.verificationBadgeVisible,
+        lastLoginDevice: user.lastLoginDevice,
+        lastLoginAt: user.lastLoginAt,
       },
     });
   } catch (error) {

@@ -5,6 +5,7 @@ const { sendPushNotificationToUser } = require("../../utils/notifyUser");
 const { userRoom } = require("../../config/kokohor/socketRooms");
 const { isBlockedBetween } = require("../../utils/kokohor/moderation");
 const { authUserId } = require("../../middlewares/kokohor/socketAuth");
+const { gateMessage } = require("../../utils/kokohor/contactGate");
 
 /**
  * A user may only read/write a DM room they belong to: the room id is built
@@ -84,7 +85,7 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
       );
       const updateResult = await Message.updateMany(
         { roomUuid: uuid, receiverId: userId, isRead: false },
-        { $set: { isRead: true } }
+        { $set: { isRead: true, readAt: new Date(), deliveredAt: new Date() } }
       );
       console.log(`📖 [join_room] marked ${updateResult.modifiedCount || 0} read`);
 
@@ -93,35 +94,41 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
         .sort({ timestamp: 1 })
         .lean();
 
-      const mappedHistory = history.map((msg) => {
-        const isImage = msg.messageType === "image";
-        const isVoice = msg.messageType === "voice";
+      const mappedHistory = history
+        // "Delete for me" — never show it back to the user who hid it.
+        .filter((msg) => !(msg.hiddenFor || []).some((id) => String(id) === String(userId)))
+        .map((msg) => {
+          const isImage = msg.messageType === "image";
+          const isVoice = msg.messageType === "voice";
+          const isGif = msg.messageType === "gif";
+          const deleted = !!msg.deletedForEveryone;
 
-        return {
-          uuid: msg.messageUuid || msg.uuid,
-          message: msg.message,
-          senderName: msg.senderName,
-          senderId: msg.senderId,
-          timestamp: msg.timestamp
-            ? msg.timestamp.toISOString()
-            : new Date().toISOString(),
-          messageType: msg.messageType || "text",
-          imageuri: isImage
-            ? msg.imageuri || msg.mediaUri || undefined
-            : undefined,
-          audioUri: isVoice
-            ? msg.audioUri || msg.mediaUri || undefined
-            : undefined,
-          videouri: msg.videouri || "",
-          duration: msg.duration || 0,
-          ...(msg.messageType === "call" && {
-            callStatus: msg.callStatus || "ended",
-            callType: msg.callType || "audio",
-          }),
-          status: "sent",
-          isRead: msg.isRead || false,
-        };
-      });
+          return {
+            uuid: msg.messageUuid || msg.uuid,
+            message: deleted ? "" : msg.message,
+            senderName: msg.senderName,
+            senderId: msg.senderId,
+            timestamp: msg.timestamp
+              ? msg.timestamp.toISOString()
+              : new Date().toISOString(),
+            messageType: msg.messageType || "text",
+            imageuri: !deleted && (isImage || isGif) ? msg.imageuri || msg.mediaUri || undefined : undefined,
+            gifPreviewUrl: !deleted && isGif ? msg.gifPreviewUrl || "" : undefined,
+            audioUri: !deleted && isVoice ? msg.audioUri || msg.mediaUri || undefined : undefined,
+            videouri: deleted ? "" : msg.videouri || "",
+            duration: msg.duration || 0,
+            ...(msg.messageType === "call" && {
+              callStatus: msg.callStatus || "ended",
+              callType: msg.callType || "audio",
+            }),
+            status: msg.readAt ? "read" : msg.deliveredAt ? "delivered" : "sent",
+            isRead: msg.isRead || false,
+            deleted,
+            edited: !deleted && !!msg.editedAt,
+            reactions: deleted ? [] : msg.reactions || [],
+            replyTo: deleted ? undefined : msg.replyTo || undefined,
+          };
+        });
 
       console.log(
         `📤 [join_room] EMITTING LOAD_MESSAGES (Count: ${mappedHistory.length}) to socket.`
@@ -158,9 +165,12 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
       messageUuid,
       messageType = "text",
       mediaUri: base64Media,
+      gifUrl,
+      gifPreviewUrl = "",
       duration = 0,
       receiverProfilePicture = "",
       senderProfilePicture = "",
+      replyTo,
     } = data;
 
     if (!roomUuid || !senderId || !receiverId || !messageUuid) {
@@ -184,12 +194,30 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
       });
     }
 
+    // First-contact gate: a message to someone never messaged before (and
+    // who hasn't messaged me) goes out as a Message Request rather than a
+    // normal message. Replying auto-approves, same as everything else.
+    let contactGate = { status: "approved", isFirstContact: false };
+    try {
+      contactGate = await gateMessage({
+        roomUuid,
+        senderId,
+        receiverId,
+        preview: textMessage || (messageType !== "text" ? `Sent a ${messageType}` : ""),
+      });
+    } catch (gateErr) {
+      console.error("❌ [send_message] contact gate failed (passing through):", gateErr);
+    }
+
     try {
       let imageuri = "",
         videouri = "",
         audioUri = "";
 
-      if (base64Media && messageType !== "text") {
+      if (messageType === "gif" && gifUrl) {
+        // GIFs already live at a provider URL — no upload needed.
+        imageuri = gifUrl;
+      } else if (base64Media && messageType !== "text") {
         console.log(
           `⏳ [send_message] Processing base64 media upload for type: ${messageType}...`
         );
@@ -232,6 +260,8 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
             ? "Sent a video"
             : messageType === "voice"
             ? "Sent a voice message"
+            : messageType === "gif"
+            ? "Sent a GIF"
             : "New message"),
         senderName: senderName || "User",
         senderId,
@@ -241,15 +271,19 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
         imageuri,
         videouri,
         audioUri,
+        gifPreviewUrl: messageType === "gif" ? gifPreviewUrl || gifUrl || "" : "",
         duration,
         receiverProfilePicture,
         senderProfilePicture,
         timestamp: new Date(),
         isRead: false,
+        replyTo: replyTo && replyTo.messageUuid ? replyTo : undefined,
       });
 
       await newMessage.save();
       console.log(`✅ [send_message] Message saved with ID: ${newMessage._id}`);
+
+      const isRequest = contactGate.status === "pending";
 
       const messageToSend = {
         uuid: messageUuid,
@@ -259,11 +293,17 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
         timestamp: newMessage.timestamp.toISOString(),
         messageType: newMessage.messageType,
         imageuri: newMessage.imageuri,
+        gifPreviewUrl: newMessage.gifPreviewUrl,
         videouri: newMessage.videouri,
         audioUri: newMessage.audioUri,
         duration: newMessage.duration,
         senderProfilePicture: newMessage.senderProfilePicture,
         receiverProfilePicture: newMessage.receiverProfilePicture,
+        replyTo: newMessage.replyTo,
+        status: "sent",
+        reactions: [],
+        // Message Requests: true until the receiver replies or approves.
+        isRequest,
       };
 
 
@@ -271,6 +311,17 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
       console.log(
         `✅ [send_message] Broadcasted 'receive_message' to room: ${roomUuid}`
       );
+
+      if (isRequest) {
+        // Receiver may not have this room open — surface it as a request
+        // they can see from their Requests list too.
+        io.to(userRoom(receiverId)).emit("message_request_received", {
+          roomUuid,
+          fromUserId: senderId,
+          fromUserName: newMessage.senderName,
+          preview: newMessage.message,
+        });
+      }
 
       try {
         let notificationBody = newMessage.message;
@@ -280,11 +331,11 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
           notificationBody = "Sent a voice message";
 
         await sendPushNotificationToUser(receiverId, {
-          title: senderName || "New Message",
-          body: notificationBody,
-          router: "/messages/chat",
+          title: isRequest ? `${senderName || "Someone"} sent a message request` : senderName || "New Message",
+          body: isRequest ? "Tap to view their message" : notificationBody,
+          router: isRequest ? "/messages/requests" : "/messages/chat",
           data: {
-            type: "chat_message",
+            type: isRequest ? "message_request" : "chat_message",
             uuid: roomUuid,
             messageUuid,
             senderId,
@@ -330,6 +381,7 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
         senderName: newMessage.senderName,
         receiverId,
         unreadCount,
+        isRequest,
         profilePicture: newMessage.senderProfilePicture,
       });
 
@@ -367,21 +419,23 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
 
         const minutesPassed =
           (Date.now() - new Date(msg.timestamp).getTime()) / 60000;
-        if (minutesPassed > 5) {
+        if (minutesPassed > 60) {
           console.error(
             `❌ [edit_message] Time limit exceeded. (${minutesPassed.toFixed(
               2
             )} mins)`
           );
-          return socket.emit("error", { message: "Time limit exceeded" });
+          return socket.emit("error", { message: "You can only edit a message within 1 hour of sending it." });
         }
 
         msg.message = newMessage.trim();
+        msg.editedAt = new Date();
         await msg.save();
 
         io.to(msg.roomUuid || uuid).emit("message_edited", {
           uuid: messageUuid,
           newMessage: msg.message,
+          edited: true,
         });
         console.log(
           `✅ [edit_message] Message edited and broadcasted successfully: ${messageUuid}`
@@ -398,7 +452,7 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
     try {
       const result = await Message.updateMany(
         { roomUuid: uuid, receiverId: userId, isRead: false },
-        { $set: { isRead: true } }
+        { $set: { isRead: true, readAt: new Date(), deliveredAt: new Date() } }
       );
       if (result.modifiedCount > 0) {
         io.to(uuid).emit("messages_marked_read", {
@@ -423,17 +477,104 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
         const msg = await Message.findOne({ messageUuid });
         if (!msg) return;
 
-        if (forEveryone && msg.senderId === userId) {
-          await Message.deleteOne({ messageUuid });
-          io.to(msg.roomUuid || uuid).emit("message_deleted", { uuid: messageUuid });
+        if (forEveryone) {
+          if (String(msg.senderId) !== String(userId)) {
+            return socket.emit("error", { message: "Only the sender can delete this for everyone." });
+          }
+          const minutesPassed = (Date.now() - new Date(msg.timestamp).getTime()) / 60000;
+          if (minutesPassed > 60) {
+            return socket.emit("error", {
+              message: "You can only delete a message for everyone within 1 hour of sending it.",
+            });
+          }
+          // Soft "tombstone" delete — keeps the row so the thread shows
+          // "This message was deleted" instead of leaving a gap.
+          msg.deletedForEveryone = true;
+          msg.message = "";
+          msg.imageuri = "";
+          msg.videouri = "";
+          msg.audioUri = "";
+          msg.reactions = [];
+          await msg.save();
+          io.to(msg.roomUuid || uuid).emit("message_deleted", { uuid: messageUuid, forEveryone: true });
         } else {
-          socket.emit("message_deleted", { uuid: messageUuid });
+          // "Delete for me" — any time, works for sender or receiver,
+          // persists so it stays hidden across sessions/devices.
+          if (!msg.hiddenFor.some((id) => String(id) === String(userId))) {
+            msg.hiddenFor.push(String(userId));
+            await msg.save();
+          }
+          socket.emit("message_deleted", { uuid: messageUuid, forEveryone: false });
         }
       } catch (err) {
         console.error("❌ [delete_message] Delete failed:", err);
       }
     }
   );
+
+  // Add/replace/remove a reaction (one emoji per user per message).
+  socket.on(
+    "react_to_message",
+    async ({ uuid, messageUuid, userId: claimedUserId, emoji }) => {
+      const userId = authUserId(socket, claimedUserId);
+      if (!userId || !messageUuid) return;
+      try {
+        const msg = await Message.findOne({ messageUuid });
+        if (!msg) return;
+        if (!(await canAccessRoom(userId, msg.roomUuid))) return;
+
+        const existingIdx = msg.reactions.findIndex((r) => String(r.userId) === String(userId));
+        let result;
+        if (!emoji) {
+          // Explicit removal.
+          if (existingIdx !== -1) msg.reactions.splice(existingIdx, 1);
+          result = "removed";
+        } else if (existingIdx !== -1 && msg.reactions[existingIdx].emoji === emoji) {
+          // Tapping the same emoji again clears it (toggle off).
+          msg.reactions.splice(existingIdx, 1);
+          result = "removed";
+        } else if (existingIdx !== -1) {
+          msg.reactions[existingIdx].emoji = emoji;
+          result = "updated";
+        } else {
+          msg.reactions.push({ userId: String(userId), emoji });
+          result = "added";
+        }
+        await msg.save();
+
+        io.to(msg.roomUuid || uuid).emit("message_reaction", {
+          uuid: messageUuid,
+          reactions: msg.reactions,
+          result,
+        });
+      } catch (err) {
+        console.error("❌ [react_to_message] Failed:", err);
+      }
+    }
+  );
+
+  // Delivery receipt — fired by the recipient's client as soon as a
+  // `receive_message` socket event actually reaches it (app open, in
+  // foreground or background — not just when the thread is opened).
+  socket.on("message_delivered", async ({ uuid, messageUuid, userId: claimedUserId } = {}) => {
+    const userId = authUserId(socket, claimedUserId);
+    if (!userId || !messageUuid) return;
+    try {
+      const msg = await Message.findOneAndUpdate(
+        { messageUuid, receiverId: userId, deliveredAt: null },
+        { $set: { deliveredAt: new Date() } },
+        { new: true }
+      );
+      if (msg) {
+        io.to(msg.roomUuid || uuid).emit("message_status", {
+          uuid: messageUuid,
+          status: msg.readAt ? "read" : "delivered",
+        });
+      }
+    } catch (err) {
+      console.error("❌ [message_delivered] Failed:", err);
+    }
+  });
 
   socket.on("typing", (data) => {
     if (!data?.uuid || !socket.rooms.has(data.uuid)) return; // only rooms you joined

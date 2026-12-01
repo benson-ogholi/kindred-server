@@ -40,6 +40,7 @@ const notificationSchema = new mongoose.Schema(
         "PAYMENT_REJECTED", // When admin declines
         "SAFETY_NET_RELEASED",
         "GROUP_CALL_MISSED",
+        "MENTION", // @mentioned in a post or comment
       ],
     },
     title: {
