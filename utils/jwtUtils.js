@@ -20,11 +20,21 @@ const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "365d";
 /**
  * Generate JWT Token
  * @param {string} userId - MongoDB _id of the user
+ * @param {object} [extraClaims] - extra claims to embed, e.g.
+ *        { viewOnly: true, actingParent: "<parentId>" } for a parent
+ *        inspecting a child's account. These are carried IN THE TOKEN so
+ *        the server can enforce them on every request — UI-only locking
+ *        would be bypassable.
+ * @param {string} [expiresIn] - overrides the default lifetime (view-only
+ *        sessions are deliberately short-lived).
  * @returns {string} Signed JWT token
  */
-const generateToken = (userId) => {
+const generateToken = (userId, extraClaims = {}, expiresIn = JWT_EXPIRES_IN) => {
   if (!userId) throw new Error("User ID is required to generate token");
-  return jwt.sign({ id: userId }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN, algorithm: "HS256" });
+  return jwt.sign({ id: userId, ...extraClaims }, JWT_SECRET, {
+    expiresIn,
+    algorithm: "HS256",
+  });
 };
 
 /**

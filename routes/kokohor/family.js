@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const Family = require("../../models/kokohor/Family");
+const { canChildJoinGroup, logParentalEvent } = require("../../utils/kokohor/parental");
 const { protect, checkStatus } = require("../../middlewares/kokohor/authMiddleware");
 const { createFamilyNotifications } = require("../../utils/notificationHelper");
 const User = require("../../models/kokohor/User");
@@ -718,6 +719,16 @@ router.post("/:familyId/accept", protect, checkStatus, async (req, res) => {
       return res.status(400).json({ message: "No pending invite" });
     }
 
+    if (req.user?.parentalProfile?.guardianId) {
+      logParentalEvent({
+        childId: req.user._id,
+        guardianId: req.user.parentalProfile.guardianId,
+        type: "group_invite_received",
+        summary: `Joined the family group "${family.familyName}" from an invite.`,
+        meta: { familyId: String(family._id) },
+      }).catch(() => {});
+    }
+
     family.members.push(userId);
     family.pendingInvites = family.pendingInvites.filter(
       (id) => id.toString() !== userId
@@ -774,6 +785,15 @@ router.post("/:familyId/request", protect, checkStatus, async (req, res) => {
     if (!family) return res.status(404).json({ message: "Family not found" });
     if (family.members.includes(userId))
       return res.status(400).json({ message: "Already a member" });
+
+    // PARENTAL CONTROLS — "invite-only groups". This endpoint is the
+    // self-initiated path (no invite exists), so a managed child with the
+    // restriction on is refused here. Accepting a real invite goes through
+    // /:familyId/accept, which stays allowed.
+    const joinCheck = await canChildJoinGroup(req.user, { invited: false });
+    if (!joinCheck.allowed) {
+      return res.status(403).json({ message: joinCheck.message, reason: joinCheck.reason });
+    }
 
     family.joinRequests.push(userId);
     await family.save();

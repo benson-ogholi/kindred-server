@@ -2,6 +2,7 @@
 const jwt = require("jsonwebtoken");
 const User = require("../../models/kokohor/User");
 const { verifyToken } = require("../../utils/jwtUtils");
+const { blockViewOnlyWrites } = require("./viewOnly");
 
 /**
  * Middleware to protect private routes
@@ -31,7 +32,17 @@ const protect = async (req, res, next) => {
       }
 
       req.user = user;
-      return next();
+      // View-only (parent inspecting a child) travels in the token itself.
+      // middlewares/kokohor/viewOnly.js turns this into a hard block on
+      // every write, so a parent can look but never act as the child.
+      req.viewOnly = decoded.viewOnly === true;
+      req.actingParent = decoded.actingParent || null;
+
+      // Enforced here rather than as a separate app-level middleware: a
+      // global guard would run BEFORE this point and see req.viewOnly as
+      // undefined. Doing it inside protect means every protected route is
+      // covered automatically, including ones added later.
+      return blockViewOnlyWrites(req, res, next);
     } catch (error) {
       return res.status(401).json({ message: "Not authorized, invalid or expired token" });
     }

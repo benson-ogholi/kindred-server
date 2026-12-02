@@ -199,7 +199,7 @@ exports.create = async (req, res) => {
       meta,
     });
 
-    await content.populate("author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible");
+    await content.populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
 
     broadcast(req, "kokohor:feed:created", content);
 
@@ -314,8 +314,8 @@ exports.getFeed = async (req, res) => {
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(Number(limit))
-        .populate("author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible")
-        .populate("originalAuthor", "firstName lastName profilePicture verificationStatus verificationBadgeVisible"),
+        .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
+        .populate("originalAuthor", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"),
       UnifiedContent.countDocuments(filter),
     ]);
 
@@ -341,7 +341,7 @@ exports.getPublicFeed = async (req, res) => {
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(Number(limit))
-      .populate("author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible");
+      .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
 
     res.json({ items, page: Number(page), limit: Number(limit) });
   } catch (err) {
@@ -353,8 +353,8 @@ exports.getPublicFeed = async (req, res) => {
 exports.getOne = async (req, res) => {
   try {
     const content = await UnifiedContent.findById(req.params.id)
-      .populate("author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible")
-      .populate("comments.author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible");
+      .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
+      .populate("comments.author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
     if (!content) return res.status(404).json({ message: "Not found" });
 
     const allowed = await canViewContent(req.user._id, content);
@@ -502,7 +502,7 @@ exports.addComment = async (req, res) => {
 
     content.comments.push({ author: req.user._id, text, parent, mentions: mentionIds });
     await content.save();
-    await content.populate("comments.author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible");
+    await content.populate("comments.author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
 
     const comment = content.comments[content.comments.length - 1];
     broadcast(req, "kokohor:feed:comment", { contentId: content._id, comment });
@@ -646,7 +646,7 @@ exports.repost = async (req, res) => {
       originFamily: original.originFamily || original.family,
     });
 
-    await repost.populate("author", "firstName lastName profilePicture verificationStatus verificationBadgeVisible");
+    await repost.populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
     broadcast(req, "kokohor:feed:created", repost);
 
     gamificationService

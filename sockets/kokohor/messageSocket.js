@@ -6,6 +6,7 @@ const { userRoom } = require("../../config/kokohor/socketRooms");
 const { isBlockedBetween } = require("../../utils/kokohor/moderation");
 const { authUserId } = require("../../middlewares/kokohor/socketAuth");
 const { gateMessage } = require("../../utils/kokohor/contactGate");
+const { checkChildCommunication } = require("../../utils/kokohor/parental");
 
 /**
  * A user may only read/write a DM room they belong to: the room id is built
@@ -192,6 +193,39 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
         error: "blocked",
         message: "You can't message this user.",
       });
+    }
+
+    // PARENTAL CONTROLS — checked in BOTH directions, because a child must
+    // be protected from strangers messaging them just as much as from
+    // messaging out. Quiet hours are enforced on the child's own sending.
+    try {
+      const [senderUser, receiverUser] = await Promise.all([
+        User.findById(senderId),
+        User.findById(receiverId),
+      ]);
+
+      if (senderUser) {
+        const outbound = await checkChildCommunication(senderUser, receiverId, "message");
+        if (!outbound.allowed) {
+          return socket.emit("message_error", {
+            messageUuid,
+            error: outbound.reason,
+            message: outbound.message,
+          });
+        }
+      }
+      if (receiverUser) {
+        const inbound = await checkChildCommunication(receiverUser, senderId, "message");
+        if (!inbound.allowed) {
+          return socket.emit("message_error", {
+            messageUuid,
+            error: "recipient_restricted",
+            message: "This person isn't accepting messages from outside their family circle.",
+          });
+        }
+      }
+    } catch (parentalErr) {
+      console.error("❌ [send_message] parental check failed:", parentalErr);
     }
 
     // First-contact gate: a message to someone never messaged before (and

@@ -57,14 +57,14 @@ const { activeSnoozes } = require("../../utils/kokohor/moderation");
 async function moderationPayload(userId) {
   const u = await User.findById(userId)
     .select("blockedUsers blockedFamilies snoozes")
-    .populate("blockedUsers", "firstName lastName profilePicture")
+    .populate("blockedUsers", "firstName lastName profilePicture avatarConfig")
     .populate("blockedFamilies", "familyName familyPhoto")
     .lean();
   const snoozes = activeSnoozes(u);
   const userIds = snoozes.filter((s) => s.targetType === "user").map((s) => s.target);
   const familyIds = snoozes.filter((s) => s.targetType === "family").map((s) => s.target);
   const [users, families] = await Promise.all([
-    User.find({ _id: { $in: userIds } }).select("firstName lastName profilePicture").lean(),
+    User.find({ _id: { $in: userIds } }).select("firstName lastName profilePicture avatarConfig").lean(),
     FamilyModel.find({ _id: { $in: familyIds } }).select("familyName familyPhoto").lean(),
   ]);
   const nameFor = (s) => {
@@ -516,6 +516,7 @@ router.get("/:id", protect, async (req, res) => {
       lastName: user.lastName,
       bio: user.bio,
       profilePicture: user.profilePicture,
+      avatarConfig: user.avatarConfig,
       isVerified: user.isVerified,
       ...(showContact && {
         email: user.email,
@@ -870,98 +871,14 @@ router.post("/unfavorite", protect, async (req, res) => {
 });
 
 // ==========================================
-// 🔒 CHAT LOCK (passcode over all chats, or just specific/family chats)
-// ==========================================
-router.post("/chat-lock/set", protect, async (req, res) => {
-  try {
-    const { passcode, mode, lockedChatIds } = req.body;
-    if (!passcode || String(passcode).length < 4) {
-      return res.status(400).json({ success: false, message: "Passcode must be at least 4 digits" });
-    }
-    const user = await User.findById(req.user._id);
-    if (!user) return res.status(404).json({ success: false, message: "User not found" });
-
-    user.chatLock = {
-      passcode: await bcrypt.hash(String(passcode), 10),
-      mode: mode === "specific" ? "specific" : "all",
-      lockedChatIds: mode === "specific" ? lockedChatIds || [] : [],
-      attempts: 0,
-      lockedUntil: null,
-    };
-    await user.save();
-    res.status(200).json({ success: true, message: "Chat lock enabled" });
-  } catch (error) {
-    console.error("🔥 [POST /chat-lock/set] Error:", error);
-    res.status(500).json({ success: false, message: "Server error" });
-  }
-});
-
-router.post("/chat-lock/verify", protect, async (req, res) => {
-  try {
-    const { passcode } = req.body;
-    const user = await User.findById(req.user._id);
-    if (!user) return res.status(404).json({ success: false, message: "User not found" });
-
-    if (!user.chatLock?.passcode) {
-      return res.status(200).json({ success: true, locked: false });
-    }
-    if (user.chatLock.lockedUntil && new Date() < new Date(user.chatLock.lockedUntil)) {
-      const remainingMinutes = Math.ceil((new Date(user.chatLock.lockedUntil) - new Date()) / 60000);
-      return res.status(429).json({
-        success: false,
-        locked: true,
-        message: `Too many attempts. Try again in ${remainingMinutes} minutes.`,
-      });
-    }
-
-    const match = await bcrypt.compare(String(passcode || ""), user.chatLock.passcode);
-    if (!match) {
-      user.chatLock.attempts = (user.chatLock.attempts || 0) + 1;
-      if (user.chatLock.attempts >= 5) {
-        user.chatLock.lockedUntil = new Date(Date.now() + 15 * 60 * 1000);
-        user.chatLock.attempts = 0;
-      }
-      await user.save();
-      return res.status(400).json({ success: false, message: "Incorrect passcode" });
-    }
-
-    user.chatLock.attempts = 0;
-    user.chatLock.lockedUntil = null;
-    await user.save();
-    res.status(200).json({
-      success: true,
-      mode: user.chatLock.mode,
-      lockedChatIds: user.chatLock.lockedChatIds,
-    });
-  } catch (error) {
-    console.error("🔥 [POST /chat-lock/verify] Error:", error);
-    res.status(500).json({ success: false, message: "Server error" });
-  }
-});
-
-router.post("/chat-lock/disable", protect, async (req, res) => {
-  try {
-    const user = await User.findById(req.user._id);
-    if (!user) return res.status(404).json({ success: false, message: "User not found" });
-    user.chatLock = { passcode: "", mode: "all", lockedChatIds: [], attempts: 0, lockedUntil: null };
-    await user.save();
-    res.status(200).json({ success: true, message: "Chat lock disabled" });
-  } catch (error) {
-    console.error("🔥 [POST /chat-lock/disable] Error:", error);
-    res.status(500).json({ success: false, message: "Server error" });
-  }
-});
-
-// ==========================================
-// 🔄 CHAT RESET (Profile) — clears chat lock, pins and chat-specific
-// favorites/mutes without touching posts, families, or the account itself.
+// 🔄 CHAT RESET (Profile) — clears pins and chat-specific favorites/mutes
+// without touching posts, families, or the account itself.
 // ==========================================
 router.post("/chat-reset", protect, async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ success: false, message: "User not found" });
 
-    user.chatLock = { passcode: "", mode: "all", lockedChatIds: [], attempts: 0, lockedUntil: null };
     user.pinnedChats = [];
     user.favoriteUserIds = [];
     await user.save();

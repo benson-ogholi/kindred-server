@@ -6,6 +6,8 @@ const sendEmail = require("../../utils/sendEmail");
 const router = express.Router();
 const { generateToken } = require("../../utils/jwtUtils");
 const { randomAvatarConfig } = require("../../utils/kokohor/randomAvatar");
+const { isAuthorizedSender } = require("../../utils/kokohor/authorizedSenders");
+const { graduateIfAdult } = require("../../utils/kokohor/parental");
 
 // Helper: Capitalize first letter of each word
 const capitalizeName = (name) => {
@@ -266,8 +268,8 @@ router.post("/login", async (req, res) => {
 
     // 6. Auto-verify (identity badge) these accounts, every login and
     // across account switches, regardless of what an earlier session did.
-    const AUTO_VERIFIED_EMAILS = ["bensonogholi@gmail.com", "ikennaibenemee@gmail.com"];
-    if (AUTO_VERIFIED_EMAILS.includes(email) && user.verificationStatus !== "verified") {
+    // Same list that gates announcement management, kept in one place.
+    if (isAuthorizedSender(email) && user.verificationStatus !== "verified") {
       user.verificationStatus = "verified";
       user.verificationReviewedAt = new Date();
       user.verificationRejectReason = "";
@@ -279,6 +281,16 @@ router.post("/login", async (req, res) => {
     user.lastLoginAt = new Date();
 
     await user.save();
+
+    // 8. 18+ AUTOMATIC GRADUATION — if a managed child has reached 18, this
+    // cuts the guardian link, clears every restriction and notifies both
+    // sides. Idempotent, so running it on each login is safe and means the
+    // transition happens without anyone having to trigger it.
+    try {
+      await graduateIfAdult(user);
+    } catch (e) {
+      console.error("[auth/login] graduation check failed:", e.message);
+    }
 
     // 6. Successful login response
     const token = generateToken(user._id);

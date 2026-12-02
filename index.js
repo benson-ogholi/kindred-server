@@ -110,6 +110,7 @@ const { registerMessageSocketHandlers } = require("./sockets/kokohor/messageSock
 const { startSafetyNetCron } = require("./cron/kokohor/safetyNetCrons");
 const GroupCallLog = require("./models/kokohor/GroupCallLog");
 const { isBlockedBetween } = require("./utils/kokohor/moderation");
+const { checkChildCommunication } = require("./utils/kokohor/parental");
 
 const app = express();
 const server = http.createServer(app);
@@ -165,6 +166,8 @@ app.use("/api/v1/calls", require("./routes/kokohor/callConfig"));
 // Single-file uploads to Backblaze -> { url } (photos / voice notes for posts)
 app.use("/api/v1/uploads", require("./routes/kokohor/uploads"));
 app.use("/api/v1/connections", require("./routes/kokohor/connections"));
+app.use("/api/v1/announcements", require("./routes/kokohor/announcements"));
+app.use("/api/v1/parental", require("./routes/kokohor/parental"));
 // Share links / deep-link landing pages / .well-known (kokohorcircle.com)
 app.use(require("./routes/kokohor/shareLinks"));
 app.use("/api/v1/gamification", gamificationRoutes);
@@ -1413,6 +1416,36 @@ io.on("connection", (socket) => {
       return;
     }
 
+    // PARENTAL CONTROLS — refuse the call before it ever rings. Checked on
+    // both sides so a managed child can neither call a stranger nor be
+    // rung by one ("cannot receive/pick calls from strangers"), and so
+    // quiet hours stop calls too.
+    if (isCaller && callerId && receiverId) {
+      try {
+        const [callerUser, receiverUser] = await Promise.all([
+          User.findById(callerId),
+          User.findById(receiverId),
+        ]);
+        const outbound = callerUser
+          ? await checkChildCommunication(callerUser, receiverId, "call")
+          : { allowed: true };
+        const inbound = receiverUser
+          ? await checkChildCommunication(receiverUser, callerId, "call")
+          : { allowed: true };
+
+        if (!outbound.allowed || !inbound.allowed) {
+          const message = !outbound.allowed
+            ? outbound.message
+            : "This person isn't accepting calls from outside their family circle.";
+          socket.emit("call-ended", { roomId, reason: "restricted" });
+          socket.emit("kookohor-call-blocked", { roomId, message });
+          return;
+        }
+      } catch (parentalErr) {
+        console.error("❌ [call] parental check failed:", parentalErr);
+      }
+    }
+
     if (isCaller) {
       // brand-new outgoing call: wipe anything left from a previous call on this room
       clearRingTimer(roomId);
@@ -1749,6 +1782,7 @@ io.on("connection", (socket) => {
             receiverProfilePicture: {
               $ifNull: ["$userDetails.profilePicture", ""],
             },
+            avatarConfig: { $ifNull: ["$userDetails.avatarConfig", null] },
           },
         },
         { $sort: { timestamp: -1 } },
@@ -1935,6 +1969,7 @@ io.on("connection", (socket) => {
             profilePicture: {
               $ifNull: ["$userDetails.profilePicture", null],
             },
+            avatarConfig: { $ifNull: ["$userDetails.avatarConfig", null] },
             isOnline: {
               $ifNull: ["$userDetails.isOnline", false],
             },

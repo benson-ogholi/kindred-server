@@ -197,6 +197,57 @@ const userSchema = new mongoose.Schema(
       },
     },
 
+    /* 👶 PARENTAL CONTROLS
+     * Two sides of the same relationship:
+     *  - a PARENT carries `managedChildren` + `parentalPin`
+     *  - a CHILD carries `parentalProfile.guardianId` + restrictions
+     * Enforcement lives in utils/kokohor/parental.js and is applied in the
+     * message socket, call setup and family-join paths — not just the UI.
+     */
+    managedChildren: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+
+    /** PIN that gates changing controls and leaving view-only mode. */
+    parentalPin: {
+      hash: { type: String, default: "" }, // bcrypt
+      attempts: { type: Number, default: 0 },
+      lockedUntil: { type: Date, default: null },
+    },
+
+    parentalProfile: {
+      guardianId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "User",
+        default: null,
+      },
+      /** Whichever the parent supplied; age is derived from DOB when present. */
+      childDateOfBirth: { type: Date, default: null },
+      childAgeAtSetup: { type: Number, default: null },
+      /** Recomputed on login and on every controls read. */
+      isMinor: { type: Boolean, default: false },
+      /** Set the moment they turn 18 and the account becomes independent. */
+      graduatedAt: { type: Date, default: null },
+      /** Child finished name + picture after verifying the OTP. */
+      onboardingComplete: { type: Boolean, default: false },
+
+      restrictions: {
+        blockStrangerMessages: { type: Boolean, default: true },
+        blockStrangerCalls: { type: Boolean, default: true },
+        inviteOnlyGroups: { type: Boolean, default: true },
+        quietHours: {
+          enabled: { type: Boolean, default: false },
+          // Minutes from local midnight. start > end means the window wraps
+          // past midnight (e.g. 21:00 → 07:00), which is the normal case.
+          startMinute: { type: Number, default: 21 * 60 },
+          endMinute: { type: Number, default: 7 * 60 },
+        },
+        /** 0 = unlimited. Enforced as a daily budget by the client timer. */
+        dailyScreenMinutes: { type: Number, default: 0 },
+      },
+
+      /** Always allowed, regardless of the stranger rules above. */
+      trustedContacts: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    },
+
     /* 🚫 BLOCK & SNOOZE (see utils/kokohor/moderation.js) */
     // Blocked users: their content is hidden from me, they can't message or
     // call me, and I get no notifications from them.
@@ -226,16 +277,6 @@ const userSchema = new mongoose.Schema(
     // Users marked as Favorites (separate from pinning).
     favoriteUserIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
 
-    /* 🔒 CHAT LOCK (separate from the app-opening `passcode` above) */
-    chatLock: {
-      passcode: { type: String, default: "" }, // bcrypt hash
-      mode: { type: String, enum: ["all", "specific"], default: "all" },
-      // roomUuids / family _ids that need the passcode when mode === "specific".
-      lockedChatIds: [{ type: String }],
-      attempts: { type: Number, default: 0 },
-      lockedUntil: { type: Date, default: null },
-    },
-
     /* 📂 RELATIONAL DATA (Heritage & Sanctuary) */
     savedFamilies: [
       {
@@ -256,9 +297,10 @@ userSchema.set("toJSON", {
     }
     delete ret.password;
     delete ret.__v;
-    if (ret.chatLock) {
-      ret.chatLock.hasPasscode = !!ret.chatLock.passcode;
-      delete ret.chatLock.passcode;
+    // Never ship the parental PIN hash to a client — expose only whether
+    // one is set, which is all the UI needs to decide what to prompt for.
+    if (ret.parentalPin) {
+      ret.parentalPin = { hasPin: !!ret.parentalPin.hash };
     }
     return ret;
   },
