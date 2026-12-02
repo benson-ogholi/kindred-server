@@ -246,6 +246,25 @@ const activeCalls = new Map();
 const userRoom = (id) => `user:${id}`;
 const callRoom = (roomId) => `call:${roomId}`;
 
+/**
+ * Whether a user currently has at least one live socket connected.
+ *
+ * Used to keep call pushes a strict FALLBACK: if the socket is alive the
+ * app rings itself — full-screen in-app ringer when it's in the foreground,
+ * and its own local call notification when it's backgrounded (see
+ * CallProvider.handleIncomingCall). Sending an FCM call push on top of that
+ * is what made incoming calls look and sound like an ordinary notification
+ * banner, and played two ringtones at once.
+ */
+const hasLiveSocket = (userId) => {
+  try {
+    const room = io?.sockets?.adapter?.rooms?.get(userRoom(userId));
+    return !!room && room.size > 0;
+  } catch {
+    return false; // unknown → fall back to sending the push
+  }
+};
+
 const sendNotification = async (userId, payload) => {
   try {
     await sendSocketNotification(userId, payload);
@@ -1473,19 +1492,30 @@ io.on("connection", (socket) => {
         sentAt, // doubles as the unique call key on the client
       });
 
-      // --- INTEGRATED: send FCM background push notification ---
-      sendCallPush(receiverId, {
-        type: "incoming_call",
-        roomId,
-        callerId,
-        receiverId,
-        callerName: call.callerName,
-        callerProfilePicture: callerUser?.profilePicture || "",
-        receiverName: displayName(receiverUser),
-        receiverProfilePicture: receiverUser?.profilePicture || "",
-        callType,
-        sentAt,
-      });
+      // Push is a FALLBACK only — when the receiver has no live socket we
+      // can't ring them in-app, so FCM wakes the device. With a live socket
+      // the app rings itself (full-screen ringer in the foreground, its own
+      // call notification in the background), and an extra push here is what
+      // made calls read as a plain notification banner with a second
+      // ringtone playing over the in-app one.
+      if (hasLiveSocket(receiverId)) {
+        console.log(
+          `🔕 [call] Skipping FCM call push for ${receiverId} — live socket, app rings in-app.`
+        );
+      } else {
+        sendCallPush(receiverId, {
+          type: "incoming_call",
+          roomId,
+          callerId,
+          receiverId,
+          callerName: call.callerName,
+          callerProfilePicture: callerUser?.profilePicture || "",
+          receiverName: displayName(receiverUser),
+          receiverProfilePicture: receiverUser?.profilePicture || "",
+          callType,
+          sentAt,
+        });
+      }
 
       clearRingTimer(roomId);
       ringTimers.set(

@@ -193,6 +193,34 @@ router.patch(
   }
 );
 
+/**
+ * DELETE /profile-picture — "Use Avatar" in the app.
+ *
+ * Clears the stored photo so every surface falls back to the user's
+ * character avatar. The avatarConfig is left untouched, so turning the
+ * toggle on and later uploading a new photo both work without losing the
+ * avatar they customised.
+ */
+router.delete("/profile-picture", protect, async (req, res) => {
+  try {
+    const user = await User.findByIdAndUpdate(
+      req.user._id,
+      { profilePicture: null },
+      { new: true }
+    ).select("-password");
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    res.status(200).json({
+      success: true,
+      message: "Profile picture removed — your avatar is now shown.",
+      user,
+    });
+  } catch (error) {
+    console.error("🔥 [DELETE /profile-picture] Error:", error);
+    res.status(500).json({ success: false, message: "Server error removing image" });
+  }
+});
+
 router.patch("/profile", protect, async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
@@ -984,6 +1012,34 @@ router.patch("/verification/badge-visibility", protect, async (req, res) => {
     res.status(200).json({ success: true, verificationBadgeVisible: user.verificationBadgeVisible });
   } catch (error) {
     console.error("🔥 [PATCH /verification/badge-visibility] Error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// ==========================================
+// 🧑‍🎨 CHARACTER AVATAR — randomized at signup, editable any time
+// ==========================================
+const AVATAR_FIELDS = [
+  "style", "skinTone", "backgroundColor", "hairstyle", "hairColor",
+  "glasses", "headwear", "extra", "outfit", "outfitColor", "expression",
+];
+
+router.patch("/avatar-config", protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    const current = user.avatarConfig?.toObject?.() || user.avatarConfig || {};
+    const next = { ...current };
+    for (const field of AVATAR_FIELDS) {
+      if (req.body[field] !== undefined) next[field] = req.body[field];
+    }
+    user.avatarConfig = next;
+    await user.save();
+
+    res.status(200).json({ success: true, avatarConfig: user.avatarConfig });
+  } catch (error) {
+    console.error("🔥 [PATCH /avatar-config] Error:", error);
     res.status(500).json({ success: false, message: "Server error" });
   }
 });

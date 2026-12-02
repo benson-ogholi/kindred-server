@@ -5,6 +5,7 @@ const Otp = require("../../models/kokohor/Otp");
 const sendEmail = require("../../utils/sendEmail");
 const router = express.Router();
 const { generateToken } = require("../../utils/jwtUtils");
+const { randomAvatarConfig } = require("../../utils/kokohor/randomAvatar");
 
 // Helper: Capitalize first letter of each word
 const capitalizeName = (name) => {
@@ -92,6 +93,7 @@ router.post("/register", async (req, res) => {
       dateOfBirth,
       password: hashedPassword,
       isVerified: false,
+      avatarConfig: randomAvatarConfig(),
     });
     await user.save();
 

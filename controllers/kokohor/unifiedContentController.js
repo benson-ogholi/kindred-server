@@ -170,7 +170,19 @@ exports.create = async (req, res) => {
     const member = await isFamilyMember(req.user._id, family);
     if (!member) return res.status(403).json({ message: "Not a member of this family" });
 
+    console.log("[POST_SERVER] incoming create request:", {
+      type,
+      family,
+      visibility,
+      title,
+      hasBody: !!body,
+      bodyImages: JSON.stringify(req.body.images ?? null),
+      files: (req.files || []).map((f) => ({ field: f.fieldname, name: f.originalname, size: f.size })),
+    });
+
     const { images, voiceNote } = await uploadedMediaFields(req, type, req.body.images, req.body.voiceNote);
+
+    console.log("[POST_SERVER] resolved media — images:", JSON.stringify(images ?? null), "voiceNote:", JSON.stringify(voiceNote ?? null));
 
     const content = await UnifiedContent.create({
       type,
@@ -221,8 +233,16 @@ exports.create = async (req, res) => {
       }).catch(() => {});
     }
 
+    console.log("[POST_SERVER] saved post document:", {
+      _id: content._id,
+      type: content.type,
+      images: JSON.stringify(content.images ?? null),
+      imageCount: Array.isArray(content.images) ? content.images.length : 0,
+    });
+
     res.status(201).json({ content });
   } catch (err) {
+    console.error("[POST_SERVER] create failed:", err);
     console.error("[unifiedContent.create]", err);
     res.status(500).json({ message: "Failed to create content" });
   }

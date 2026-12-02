@@ -37,6 +37,40 @@ const userSchema = new mongoose.Schema(
       type: String,
       default: null, // Backblaze B2 or Cloudinary URL
     },
+    /* 🧑‍🎨 CHARACTER AVATAR — shown everywhere profilePicture is empty.
+     * Randomly assigned at signup, customizable afterwards from the app. */
+    avatarConfig: {
+      style: { type: String, enum: ["male", "female", "kid", "teen"], default: "male" },
+      skinTone: { type: String, default: "#C68642" },
+      backgroundColor: { type: String, default: "#FFE08A" },
+      hairstyle: {
+        type: String,
+        enum: [
+          "afro", "afroPuffs", "fade", "buzzCut", "braids", "cornrows", "locs",
+          "curls", "wavy", "straight", "ponytail", "bun", "bob", "long", "mohawk",
+        ],
+        default: "fade",
+      },
+      hairColor: { type: String, default: "#2B2B2B" },
+      glasses: { type: String, enum: ["none", "round", "square", "sunglasses"], default: "none" },
+      headwear: {
+        type: String,
+        enum: ["none", "cap", "beanie", "headband", "headwrap", "graduationCap"],
+        default: "none",
+      },
+      extra: {
+        type: String,
+        enum: ["none", "headphones", "earrings", "hairBow", "starClips", "freckles"],
+        default: "none",
+      },
+      outfit: {
+        type: String,
+        enum: ["tshirt", "hoodie", "schoolUniform", "sweater", "kaftan"],
+        default: "tshirt",
+      },
+      outfitColor: { type: String, default: "#4A90D9" },
+      expression: { type: String, enum: ["smile", "bigGrin", "calm", "wink"], default: "smile" },
+    },
     password: {
       type: String,
       required: true,
