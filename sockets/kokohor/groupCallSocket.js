@@ -87,6 +87,39 @@ async function userBelongsToAnyFamily(userId, familyIds) {
   return false;
 }
 
+/**
+ * Display identity for a call tile: name, photo, and the character-avatar
+ * config used when there's no photo. Cached for the life of the process —
+ * these barely change and a group call would otherwise re-query the same
+ * handful of users on every join/leave broadcast.
+ */
+const participantProfileCache = new Map();
+const PROFILE_TTL_MS = 10 * 60 * 1000;
+
+async function participantProfile(userId) {
+  const key = String(userId);
+  const hit = participantProfileCache.get(key);
+  if (hit && Date.now() - hit.at < PROFILE_TTL_MS) return hit.value;
+  try {
+    const User = require("../../models/kokohor/User");
+    const user = await User.findById(key)
+      .select("firstName lastName profilePicture avatarConfig")
+      .lean();
+    const value = user
+      ? {
+          name: [user.firstName, user.lastName].filter(Boolean).join(" ") || "Member",
+          profilePicture: user.profilePicture || null,
+          avatarConfig: user.avatarConfig || null,
+        }
+      : { name: "Member", profilePicture: null, avatarConfig: null };
+    participantProfileCache.set(key, { at: Date.now(), value });
+    return value;
+  } catch (err) {
+    console.error("[groupCallSocket] profile lookup failed:", err.message);
+    return { name: "Member", profilePicture: null, avatarConfig: null };
+  }
+}
+
 function participantList(call) {
   return [...call.participants.entries()].map(([socketId, p]) => ({ socketId, ...p }));
 }
@@ -281,7 +314,10 @@ function registerGroupCallNamespace(io) {
           socket.join(groupCallRoom(existingCallId));
           socket.data.callId = existingCallId;
           socket.data.userId = callerId;
-          upsertParticipant(existing, socket.id, callerId, { videoOff: existing.callType === "audio" });
+          upsertParticipant(existing, socket.id, callerId, {
+            videoOff: existing.callType === "audio",
+            ...(await participantProfile(callerId)),
+          });
           return ack?.({ ok: true, callId: existingCallId, participants: participantList(existing), deduped: true });
         }
 
@@ -304,7 +340,10 @@ function registerGroupCallNamespace(io) {
         socket.join(groupCallRoom(callId));
         socket.data.callId = callId;
         socket.data.userId = callerId;
-        upsertParticipant(call, socket.id, callerId, { videoOff: callType === "audio" });
+        upsertParticipant(call, socket.id, callerId, {
+          videoOff: callType === "audio",
+          ...(await participantProfile(callerId)),
+        });
 
         const memberIds = await memberUserIdsForFamilies(call.familyIds);
         // Optional subset — "just a few people" instead of the whole family —
@@ -348,7 +387,9 @@ function registerGroupCallNamespace(io) {
         socket.join(groupCallRoom(callId));
         socket.data.callId = callId;
         socket.data.userId = userId;
-        upsertParticipant(call, socket.id, userId);
+        upsertParticipant(call, socket.id, userId, {
+          ...(await participantProfile(userId)),
+        });
         if (call.joinedIds) call.joinedIds.add(String(userId));
         if (!call.connectedAt && String(userId) !== String(call.initiatorId)) {
           call.connectedAt = new Date();

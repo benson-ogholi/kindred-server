@@ -488,7 +488,9 @@ router.patch("/edit-passcode", protect, async (req, res) => {
 
 router.get("/", protect, async (req, res) => {
   try {
-    const users = await User.find().select("-password");
+    // Bots are feed accounts, not people to find, invite or message — they
+    // stay out of every user-discovery surface.
+    const users = await User.find({ isBot: { $ne: true } }).select("-password");
     res.status(200).json({
       success: true,
       users,

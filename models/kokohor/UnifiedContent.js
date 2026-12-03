@@ -80,9 +80,64 @@ const ReactionSchema = new mongoose.Schema(
   { timestamps: true, _id: false }
 );
 
+/**
+ * A frozen copy of an author's identity, written when the account behind it
+ * is about to be deleted while its content is deliberately kept (see the
+ * "delete bot accounts only" admin action). Without this, populate() returns
+ * null for a deleted author and every one of those posts renders with a
+ * blank name and avatar.
+ *
+ * It is only ever read as a FALLBACK — while the account still exists the
+ * live user document always wins, so a profile edit is never shadowed by a
+ * stale snapshot.
+ */
+/**
+ * A single user's flag on a piece of content. One per user per item is
+ * enforced by the route, so `flags.length` is a true count of distinct
+ * reporters rather than a tally of repeat taps.
+ */
+const FLAG_REASONS = [
+  "spam",
+  "harassment",
+  "hate_speech",
+  "misinformation",
+  "nudity",
+  "violence",
+  "scam",
+  "other",
+];
+
+const FlagSchema = new mongoose.Schema(
+  {
+    user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    reason: { type: String, enum: FLAG_REASONS, default: "other" },
+    notes: { type: String, default: "", trim: true, maxlength: 500 },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
+const AuthorSnapshotSchema = new mongoose.Schema(
+  {
+    _id: { type: mongoose.Schema.Types.ObjectId },
+    firstName: { type: String, default: "" },
+    lastName: { type: String, default: "" },
+    profilePicture: { type: String, default: null },
+    avatarConfig: { type: mongoose.Schema.Types.Mixed, default: null },
+    isBot: { type: Boolean, default: false },
+    verificationStatus: { type: String, default: null },
+    verificationBadgeVisible: { type: Boolean, default: false },
+    capturedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
 const CommentSchema = new mongoose.Schema(
   {
     author: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    // Fallback identity if the author account is later deleted — see
+    // AuthorSnapshotSchema above.
+    authorSnapshot: { type: AuthorSnapshotSchema, default: null },
     text: { type: String, required: true, trim: true },
     // Self-reference for one level (or more, if the client wants) of threaded replies.
     parent: { type: mongoose.Schema.Types.ObjectId, default: null },
@@ -107,6 +162,22 @@ const UnifiedContentSchema = new mongoose.Schema(
     },
 
     author: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    authorSnapshot: { type: AuthorSnapshotSchema, default: null },
+
+    /* 🚩 MODERATION */
+    flags: { type: [FlagSchema], default: [] },
+    flagCount: { type: Number, default: 0, index: true },
+    isFlagged: { type: Boolean, default: false, index: true },
+    moderation: {
+      state: {
+        type: String,
+        enum: ["pending", "reviewed", "dismissed", "removed"],
+        default: "pending",
+      },
+      reviewedAt: { type: Date, default: null },
+      reviewedBy: { type: String, default: null },
+      note: { type: String, default: null },
+    },
 
     visibility: {
       type: String,
@@ -185,6 +256,54 @@ UnifiedContentSchema.pre("save", function () {
 
 UnifiedContentSchema.index({ type: 1, "meta.sourceId": 1 });
 
+/* ─────────────────── deleted-author fallback (central) ──────────────────
+ * When an author account has been deleted but its content was deliberately
+ * kept, `populate("author")` yields null. Rather than teach all fifteen
+ * populate call sites about snapshots, the substitution happens here, once,
+ * for every read of this collection.
+ *
+ * Only a NULL populated author is substituted. An un-populated ObjectId is
+ * left exactly as-is, so queries that rely on `author` being an id keep
+ * working, and a live account always takes precedence over its snapshot.
+ */
+function hydrateDeletedAuthors(doc) {
+  if (!doc || typeof doc !== "object") return;
+
+  const fill = (holder) => {
+    if (!holder) return;
+    const snap = holder.authorSnapshot;
+    if (!snap) return;
+    // Populated-but-missing is the only case we repair.
+    if (holder.author !== null && holder.author !== undefined) return;
+    holder.author = {
+      _id: snap._id || null,
+      firstName: snap.firstName || "",
+      lastName: snap.lastName || "",
+      profilePicture: snap.profilePicture || null,
+      avatarConfig: snap.avatarConfig || null,
+      verificationStatus: snap.verificationStatus || null,
+      verificationBadgeVisible: Boolean(snap.verificationBadgeVisible),
+      isBot: Boolean(snap.isBot),
+      isDeletedAccount: true,
+    };
+  };
+
+  fill(doc);
+  if (Array.isArray(doc.comments)) doc.comments.forEach(fill);
+}
+
+// Covers find / findOne / findById / findOneAndUpdate, lean or hydrated.
+UnifiedContentSchema.post("find", function (docs) {
+  if (Array.isArray(docs)) docs.forEach(hydrateDeletedAuthors);
+});
+UnifiedContentSchema.post("findOne", hydrateDeletedAuthors);
+UnifiedContentSchema.post("findOneAndUpdate", hydrateDeletedAuthors);
+// `doc.populate(...)` on an already-loaded document goes through this one.
+UnifiedContentSchema.post("save", hydrateDeletedAuthors);
+
+UnifiedContentSchema.index({ isFlagged: 1, flagCount: -1, createdAt: -1 });
+
+UnifiedContentSchema.statics.FLAG_REASONS = FLAG_REASONS;
 UnifiedContentSchema.statics.TYPES = TYPES;
 UnifiedContentSchema.statics.SYSTEM_TYPES = SYSTEM_TYPES;
 UnifiedContentSchema.statics.VISIBILITIES = VISIBILITIES;

@@ -108,6 +108,8 @@ const { registerFeedSocketHandlers } = require("./sockets/kokohor/feedSocket");
 const { registerGroupCallNamespace } = require("./sockets/kokohor/groupCallSocket");
 const { registerMessageSocketHandlers } = require("./sockets/kokohor/messageSocket");
 const { startSafetyNetCron } = require("./cron/kokohor/safetyNetCrons");
+const { startBotCrons } = require("./cron/kokohor/botCrons");
+const { reconcileStaleRuns } = require("./utils/kokohor/botTestRunner");
 const GroupCallLog = require("./models/kokohor/GroupCallLog");
 const { isBlockedBetween } = require("./utils/kokohor/moderation");
 const { checkChildCommunication } = require("./utils/kokohor/parental");
@@ -168,6 +170,8 @@ app.use("/api/v1/uploads", require("./routes/kokohor/uploads"));
 app.use("/api/v1/connections", require("./routes/kokohor/connections"));
 app.use("/api/v1/announcements", require("./routes/kokohor/announcements"));
 app.use("/api/v1/parental", require("./routes/kokohor/parental"));
+app.use("/api/v1/bots", require("./routes/kokohor/bots"));
+app.use("/api/v1/moderation", require("./routes/kokohor/moderation"));
 // Share links / deep-link landing pages / .well-known (kokohorcircle.com)
 app.use(require("./routes/kokohor/shareLinks"));
 app.use("/api/v1/gamification", gamificationRoutes);
@@ -2081,6 +2085,16 @@ mongoose
 
     // Safety Net vault release job (was defined but never started before).
     startSafetyNetCron(io);
+
+    // Bot generation (frequency read from the database each tick) and the
+    // hourly check for the 30-day post-disable purge.
+    startBotCrons();
+
+    // A test run whose process died is still marked "running" in the
+    // database; clear those so a restart doesn't block new runs forever.
+    reconcileStaleRuns().catch((e) =>
+      console.error("[botTestRunner] reconcile on boot failed:", e.message)
+    );
 
     // (Removed: a startup dump of every user's email and push token.)
   })

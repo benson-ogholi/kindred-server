@@ -75,6 +75,18 @@ const userSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    /* 🤖 BOT ACCOUNTS — generated engagement accounts. Flagged so they can be
+     * excluded from people search, invites and contact lists, and so the
+     * 30-day purge can find and delete every one of them cleanly. */
+    isBot: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    botPersona: {
+      type: String,
+      default: null,
+    },
     deviceID: {
       type: String,
       required: false,
@@ -116,6 +128,19 @@ const userSchema = new mongoose.Schema(
       type: String,
       enum: ["active", "suspended"],
       default: "active",
+      index: true,
+    },
+    /* 🚫 SUSPENSION — set by an authorized admin. `status` above is the
+     * switch; these record why, by whom, and until when. A null
+     * suspendedUntil means indefinite; a date in the past is treated as
+     * expired and lifted automatically on the user's next request. */
+    suspension: {
+      reason: { type: String, default: null },
+      suspendedAt: { type: Date, default: null },
+      suspendedUntil: { type: Date, default: null },
+      suspendedBy: { type: String, default: null },
+      liftedAt: { type: Date, default: null },
+      liftedBy: { type: String, default: null },
     },
     role: {
       type: String,

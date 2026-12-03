@@ -31,6 +31,42 @@ const protect = async (req, res, next) => {
         return res.status(401).json({ message: "User no longer exists" });
       }
 
+      // 4. Suspension. Enforced here for the same reason as view-only: a
+      //    separate app-level middleware would run before the user is
+      //    loaded and have nothing to check. Doing it inside protect covers
+      //    every protected route automatically, including ones added later.
+      if (user.status === "suspended") {
+        const until = user.suspension?.suspendedUntil
+          ? new Date(user.suspension.suspendedUntil)
+          : null;
+
+        if (until && until.getTime() <= Date.now()) {
+          // A timed suspension that has run out lifts itself rather than
+          // waiting for an admin to come back and clear it.
+          user.status = "active";
+          user.suspension = {
+            ...(user.suspension ? user.suspension.toObject?.() || user.suspension : {}),
+            liftedAt: new Date(),
+            liftedBy: "system:expiry",
+          };
+          await user.save();
+        } else {
+          // Logging out must stay possible, or a suspended client is stuck
+          // holding a token it can never clear.
+          const isLogout = req.originalUrl?.includes("/auth/logout");
+          if (!isLogout) {
+            return res.status(403).json({
+              success: false,
+              suspended: true,
+              message:
+                "Your account has been suspended. Please contact support if you believe this is a mistake.",
+              reason: user.suspension?.reason || null,
+              suspendedUntil: user.suspension?.suspendedUntil || null,
+            });
+          }
+        }
+      }
+
       req.user = user;
       // View-only (parent inspecting a child) travels in the token itself.
       // middlewares/kokohor/viewOnly.js turns this into a hard block on

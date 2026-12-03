@@ -11,6 +11,8 @@ const {
   isFamilyMember,
 } = require("../../middlewares/kokohor/familyAccess");
 const { PUBLIC_FEED_ROOM, familyRoom, userRoom } = require("../../config/kokohor/socketRooms");
+const { recordHashtags } = require("../../utils/kokohor/botEngine");
+const { maybeScheduleBotReply } = require("../../utils/kokohor/botConversation");
 const { getModeration } = require("../../utils/kokohor/moderation");
 const Notification = require("../../models/kokohor/Notification");
 
@@ -202,6 +204,18 @@ exports.create = async (req, res) => {
     await content.populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
 
     broadcast(req, "kokohor:feed:created", content);
+
+    // Count hashtags from real posts toward the trends board, not just bot
+    // ones — otherwise "trending" would only ever reflect generated content.
+    // Fire-and-forget: a trends write must never fail a post.
+    if (type !== "message") {
+      recordHashtags([title, body].filter(Boolean).join(" "), {
+        category: "general",
+        byBot: false,
+      }).catch((e) =>
+        console.error("[unifiedContent] trend record failed:", e.message)
+      );
+    }
 
     const action = GAMIFICATION_ACTION_BY_TYPE[type];
     if (action) {
@@ -506,6 +520,13 @@ exports.addComment = async (req, res) => {
 
     const comment = content.comments[content.comments.length - 1];
     broadcast(req, "kokohor:feed:comment", { contentId: content._id, comment });
+
+    // If a person just replied to a bot, queue that bot to answer in 1–5
+    // minutes. Fire-and-forget: a scheduling failure must never break
+    // commenting, and the helper swallows its own errors.
+    maybeScheduleBotReply({ content, comment, authorId: req.user._id }).catch(
+      (e) => console.error("[unifiedContent] bot reply scheduling:", e.message)
+    );
 
     gamificationService
       .award(req.user._id, "COMMENT", { relatedId: content._id, familyId: content.family, io: io(req) })
