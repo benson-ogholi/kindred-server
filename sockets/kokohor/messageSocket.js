@@ -314,8 +314,56 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
         replyTo: replyTo && replyTo.messageUuid ? replyTo : undefined,
       });
 
-      await newMessage.save();
-      console.log(`✅ [send_message] Message saved with ID: ${newMessage._id}`);
+      try {
+        await newMessage.save();
+        console.log(`✅ [send_message] Message saved with ID: ${newMessage._id}`);
+      } catch (saveErr) {
+        // `messageUuid` is uniquely indexed, so a retry of a message that
+        // actually got through lands here. It was DELIVERED — the ack was
+        // just lost — so treat it as success and re-acknowledge.
+        //
+        // Previously this fell through to the generic catch and emitted
+        // `message_error`, which told the client a delivered message had
+        // failed: the sender saw a failure for a message the recipient
+        // already had, and a retry could never clear it.
+        if (saveErr?.code === 11000) {
+          const already = await Message.findOne({ messageUuid });
+          console.log(
+            `↩️ [send_message] duplicate ${messageUuid} — re-acknowledging`
+          );
+          if (already) {
+            // Re-emit the SAME event the first delivery would have sent,
+            // to this socket only. The sender's optimistic entry then
+            // reconciles through its existing `receive_message` handler,
+            // so no new client-side event or listener is needed — and the
+            // recipient, who already has the message, is not re-notified.
+            socket.emit("receive_message", {
+              uuid: already.messageUuid,
+              message: already.message,
+              senderName: already.senderName,
+              senderId: already.senderId,
+              timestamp: already.timestamp
+                ? already.timestamp.toISOString()
+                : new Date().toISOString(),
+              messageType: already.messageType,
+              imageuri: already.imageuri,
+              gifPreviewUrl: already.gifPreviewUrl,
+              videouri: already.videouri,
+              audioUri: already.audioUri,
+              duration: already.duration,
+              senderProfilePicture: already.senderProfilePicture,
+              receiverProfilePicture: already.receiverProfilePicture,
+              replyTo: already.replyTo,
+              status: "sent",
+              reactions: already.reactions || [],
+              isRequest: false,
+              duplicate: true,
+            });
+          }
+          return;
+        }
+        throw saveErr;
+      }
 
       const isRequest = contactGate.status === "pending";
 

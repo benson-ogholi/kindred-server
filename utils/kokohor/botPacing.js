@@ -14,6 +14,14 @@
  * run may act faster. A longer gap is always fine.
  */
 
+/**
+ * The hard minimum gap, shared with the per-post pacing in
+ * models/kokohor/BotPostPacing.js. Defined here as a plain number rather
+ * than imported, so this module stays free of model dependencies and can
+ * be unit-tested on its own.
+ */
+const MIN_GAP_MS = 5 * 60 * 1000;
+
 const ACTION_PACING = {
   // 1–5 minutes between comments, anywhere in the system.
   comment: { minMs: 60 * 1000, maxMs: 5 * 60 * 1000 },
@@ -25,8 +33,10 @@ const ACTION_PACING = {
   // Reshares are visible on the feed, so they get the comment cadence.
   reshare: { minMs: 60 * 1000, maxMs: 5 * 60 * 1000 },
   // Authored content is the most visible of all — leave it slowest.
-  post: { minMs: 90 * 1000, maxMs: 6 * 60 * 1000 },
-  news: { minMs: 90 * 1000, maxMs: 6 * 60 * 1000 },
+  // Floor raised to 5 minutes: bot posts must never land closer together
+  // than the same minimum gap that governs commenting.
+  post: { minMs: MIN_GAP_MS, maxMs: 10 * 60 * 1000 },
+  news: { minMs: MIN_GAP_MS, maxMs: 10 * 60 * 1000 },
   poll: { minMs: 3 * 60 * 1000, maxMs: 15 * 60 * 1000 },
   familyShare: { minMs: 2 * 60 * 1000, maxMs: 10 * 60 * 1000 },
 };
@@ -47,10 +57,22 @@ let postSpacingOverride = null;
 
 function setPostSpacing(preset) {
   // preset: { minMs, maxMs } or null to fall back to the defaults.
-  postSpacingOverride =
-    preset && preset.minMs && preset.maxMs
-      ? { minMs: preset.minMs, maxMs: preset.maxMs }
-      : null;
+  //
+  // Clamped to MIN_GAP_MS. An admin preset may make posts SLOWER but never
+  // faster than the floor, so the "1-5 minutes" preset now behaves as
+  // 5-5 minutes at its fast end. Deliberate: the floor is a guarantee, and
+  // a preset that could undercut it would make the guarantee a suggestion.
+  if (!preset || !preset.minMs || !preset.maxMs) {
+    postSpacingOverride = null;
+    return;
+  }
+  const minMs = Math.max(MIN_GAP_MS, preset.minMs);
+  postSpacingOverride = { minMs, maxMs: Math.max(minMs, preset.maxMs) };
+}
+
+/** What the floor actually is, for admin UI and tests. */
+function minimumGapMs() {
+  return MIN_GAP_MS;
 }
 
 const AUTHORED = new Set(["post", "news", "poll"]);
@@ -138,6 +160,8 @@ function resetPacing() {
 
 module.exports = {
   ACTION_PACING,
+  MIN_GAP_MS,
+  minimumGapMs,
   setPostSpacing,
   pacingFor,
   msUntilDue,

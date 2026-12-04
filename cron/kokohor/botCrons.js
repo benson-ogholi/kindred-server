@@ -1,4 +1,5 @@
 const cron = require("node-cron");
+const BotPostPacing = require("../../models/kokohor/BotPostPacing");
 
 const BotSettings = require("../../models/kokohor/BotSettings");
 const { runBotCycle, purgeBotsIfExpired } = require("../../utils/kokohor/botEngine");
@@ -103,6 +104,14 @@ async function purgeTick() {
     const result = await purgeBotsIfExpired();
     if (!result.skipped && !result.error) {
       console.log("[botCron] purge executed:", result);
+    }
+    // Drop per-post pacing rows whose 5-minute window closed long ago.
+    // Without this the collection gains a row per commented post forever.
+    try {
+      const swept = await BotPostPacing.sweep();
+      if (swept) console.log(`[botCron] swept ${swept} stale pacing rows`);
+    } catch (err) {
+      console.error("[botCron] pacing sweep failed:", err.message);
     }
   } catch (err) {
     console.error("[botCron] purge tick failed:", err.message);

@@ -107,6 +107,7 @@ async function startRun({
   startedBy,
   targetContentId = null,
   windowMinutes = null,
+  fastMode = false,
 }) {
   await reconcileStaleRuns();
 
@@ -130,6 +131,7 @@ async function startRun({
     pacingMs: resolvedPacing,
     targetContentId,
     windowMinutes,
+    fastMode: !!fastMode,
     startedBy,
   });
 
@@ -217,9 +219,13 @@ async function execute(runId, ctx) {
       let outcome = "skip";
       let detail = "nothing eligible";
       try {
+        // A test run only skips the per-post 5-minute floor when the
+        // admin explicitly asked for it; normal runs are paced exactly
+        // like the scheduler, so a test reflects real behaviour.
+        const fastMode = !!run.fastMode;
         const result = run.targetContentId
-          ? await commentOnSpecificPost(run.targetContentId, ctxLocal)
-          : await performAction(action, ctxLocal);
+          ? await commentOnSpecificPost(run.targetContentId, ctxLocal, { fastMode })
+          : await performAction(action, ctxLocal, { fastMode });
         if (result?.error) throw new Error(result.error);
         if (result?.skipped) {
           outcome = "skip";

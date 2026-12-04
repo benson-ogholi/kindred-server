@@ -6,6 +6,7 @@ const { isFamilyMember } = require("../../middlewares/kokohor/familyAccess");
 const GroupCallLog = require("../../models/kokohor/GroupCallLog");
 const UnifiedContent = require("../../models/kokohor/UnifiedContent");
 const User = require("../../models/kokohor/User");
+const { getCallSettings } = require("../../utils/kokohor/callGate");
 const Notification = require("../../models/kokohor/Notification");
 const { sendPushNotificationToUser } = require("../../utils/notifyUser");
 const { filterUnmuted } = require("../../utils/kokohor/moderation");
@@ -295,6 +296,16 @@ function registerGroupCallNamespace(io) {
 
   nsp.on("connection", (socket) => {
     socket.on("group-call:start", async ({ familyIds, callerId: claimedCallerId, callType = "audio", targetUserIds } = {}, ack) => {
+      // Calls kill-switch — group calls are gated exactly like 1:1 ones.
+      const callGateState = await getCallSettings();
+      if (!callGateState.callsEnabled) {
+        if (typeof ack === "function") {
+          ack({ ok: false, error: "callsDisabled", message: callGateState.message });
+        }
+        socket.emit("kokohor-calls-disabled", { message: callGateState.message });
+        return;
+      }
+
       try {
         const callerId = authUserId(socket, claimedCallerId);
         if (!Array.isArray(familyIds) || familyIds.length === 0 || !callerId) {
@@ -375,6 +386,16 @@ function registerGroupCallNamespace(io) {
     });
 
     socket.on("group-call:join", async ({ callId, userId: claimedUserId } = {}, ack) => {
+      // Calls kill-switch — group calls are gated exactly like 1:1 ones.
+      const callGateState = await getCallSettings();
+      if (!callGateState.callsEnabled) {
+        if (typeof ack === "function") {
+          ack({ ok: false, error: "callsDisabled", message: callGateState.message });
+        }
+        socket.emit("kokohor-calls-disabled", { message: callGateState.message });
+        return;
+      }
+
       const userId = authUserId(socket, claimedUserId);
       try {
         const call = activeCalls.get(callId);

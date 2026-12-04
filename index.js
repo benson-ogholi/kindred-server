@@ -109,6 +109,7 @@ const { registerGroupCallNamespace } = require("./sockets/kokohor/groupCallSocke
 const { registerMessageSocketHandlers } = require("./sockets/kokohor/messageSocket");
 const { startSafetyNetCron } = require("./cron/kokohor/safetyNetCrons");
 const { startBotCrons } = require("./cron/kokohor/botCrons");
+const { guardCallSocket } = require("./utils/kokohor/callGate");
 const { reconcileStaleRuns } = require("./utils/kokohor/botTestRunner");
 const GroupCallLog = require("./models/kokohor/GroupCallLog");
 const { isBlockedBetween } = require("./utils/kokohor/moderation");
@@ -1378,12 +1379,30 @@ io.on("connection", (socket) => {
   // ---- 1-1 call authorization helpers ----
   // Signaling is only relayed between sockets that joined the same call
   // room, and only the two people on a call can accept/end it.
-  const relayTarget = (roomId, targetSocketId) => {
+  const relayTarget = (roomId, targetSocketId, label = "signal") => {
     const rid = roomId || socket.roomId;
-    if (!rid || !socket.rooms.has(callRoom(rid))) return null;
+    if (!rid) {
+      console.warn(`⚠️ [call:${label}] dropped — no room id on socket ${socket.id}`);
+      return null;
+    }
+    // A socket that is not in the call room cannot relay. This used to
+    // return null silently, which is why a failed handshake produced no
+    // trace at all; it is now logged so a stuck call is diagnosable.
+    if (!socket.rooms.has(callRoom(rid))) {
+      console.warn(
+        `⚠️ [call:${label}] dropped — sender ${socket.id} is not in room ${rid}`
+      );
+      return null;
+    }
     if (targetSocketId) {
       const t = io.sockets.sockets.get(targetSocketId);
-      return t && t.rooms.has(callRoom(rid)) ? targetSocketId : null;
+      if (!t || !t.rooms.has(callRoom(rid))) {
+        console.warn(
+          `⚠️ [call:${label}] dropped — target ${targetSocketId} not in room ${rid}`
+        );
+        return null;
+      }
+      return targetSocketId;
     }
     return callRoom(rid);
   };
@@ -1395,6 +1414,9 @@ io.on("connection", (socket) => {
 
   socket.on("kookohor-join-room", async (data) => {
     const roomId = typeof data === "object" ? data.roomId : data;
+    // Kill-switch. Checked before anything else so a disabled call never
+    // creates state, rings anyone, or sends a push.
+    if (!(await guardCallSocket(socket, roomId, "join-room"))) return;
     const isCaller = data?.isCaller !== false && data?.isCaller !== "false";
     // The caller must be the authenticated user; the callee joins as itself.
     const authed = socket.data?.kokohorUserId;
@@ -1451,10 +1473,20 @@ io.on("connection", (socket) => {
     }
 
     if (isCaller) {
-      // brand-new outgoing call: wipe anything left from a previous call on this room
-      clearRingTimer(roomId);
-      activeCalls.delete(roomId);
-      io.in(callRoom(roomId)).socketsLeave(callRoom(roomId));
+      const existing = activeCalls.get(roomId);
+      // Only wipe the room for a genuinely NEW call. A caller re-joining an
+      // answered call (after a reconnect, or a retried connectCall) used to
+      // evict the callee from the room here, which silently killed every
+      // subsequent offer/answer relay.
+      if (existing && existing.answered) {
+        console.log(
+          `🔁 [call] caller re-joining answered room ${roomId} — keeping existing participants`
+        );
+      } else {
+        clearRingTimer(roomId);
+        activeCalls.delete(roomId);
+        io.in(callRoom(roomId)).socketsLeave(callRoom(roomId));
+      }
     }
 
     const sentAt = Date.now();
@@ -1486,6 +1518,34 @@ io.on("connection", (socket) => {
       callerId,
       receiverId,
     });
+
+    // ...and tell the JOINER about anyone already in the room.
+    //
+    // This is the fix for "call picked up but never connects". Previously
+    // only the already-present side was notified, so negotiation could
+    // only ever start if the callee joined SECOND. If the caller's socket
+    // had reconnected (losing its room membership) or the callee joined
+    // first, nobody ever received `kookohor-user-connected`, no offer was
+    // created, and the call sat at "connecting" until it timed out.
+    try {
+      const peers = await io.in(callRoom(roomId)).fetchSockets();
+      const others = peers.filter((p) => p.id !== socket.id);
+      if (others.length) {
+        socket.emit("kookohor-peer-present", {
+          roomId,
+          peers: others.map((p) => p.id),
+          callerId,
+          receiverId,
+        });
+        console.log(
+          `🔗 [call] ${socket.id} joined ${roomId}; ${others.length} peer(s) already present`
+        );
+      } else {
+        console.log(`🔗 [call] ${socket.id} joined ${roomId}; first in room`);
+      }
+    } catch (peerErr) {
+      console.error("❌ [call] peer presence check failed:", peerErr.message);
+    }
 
     if (isCaller && call) {
       socket.emit("kookohor-call-started", { roomId, callKey: call.callKey });
@@ -1603,7 +1663,8 @@ io.on("connection", (socket) => {
     ack({ alive, answered: !!info?.answered });
   });
 
-  socket.on("kookohor-accept-call", ({ roomId } = {}) => {
+  socket.on("kookohor-accept-call", async ({ roomId } = {}) => {
+    if (!(await guardCallSocket(socket, roomId, "accept-call"))) return;
     const info = activeCalls.get(roomId);
     if (!info || info.answered) return;
     const me = socket.data?.kokohorUserId;
@@ -1626,8 +1687,9 @@ io.on("connection", (socket) => {
     ]).emit("call-accepted", { roomId, callKey: info.callKey });
   });
 
-  socket.on("kookohor-offer", ({ offer, roomId, targetSocketId } = {}) => {
-    const target = relayTarget(roomId, targetSocketId);
+  socket.on("kookohor-offer", async ({ offer, roomId, targetSocketId } = {}) => {
+    if (!(await guardCallSocket(socket, roomId, "offer"))) return;
+    const target = relayTarget(roomId, targetSocketId, "offer");
     if (target)
       socket
         .to(target)
@@ -1636,7 +1698,7 @@ io.on("connection", (socket) => {
 
   socket.on("kookohor-answer", ({ answer, roomId, targetSocketId } = {}) => {
     // (SDP is no longer logged — it contains network addresses/fingerprints.)
-    const target = relayTarget(roomId, targetSocketId);
+    const target = relayTarget(roomId, targetSocketId, "answer");
     if (!target) return;
     socket.to(target).emit("kookohor-answer", {
       answer,
@@ -1668,7 +1730,7 @@ io.on("connection", (socket) => {
   socket.on(
     "kookohor-ice-candidate",
     ({ candidate, roomId, targetSocketId } = {}) => {
-      const target = relayTarget(roomId, targetSocketId);
+      const target = relayTarget(roomId, targetSocketId, "ice");
       if (target)
         socket.to(target).emit("kookohor-ice-candidate", {
           candidate,

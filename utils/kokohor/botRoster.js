@@ -1731,10 +1731,201 @@ function commentFallbacks(persona) {
   return COMMENT_FALLBACKS[persona] || COMMENT_FALLBACKS.news;
 }
 
-const EXPECTED_BOT_COUNT = 63;
-if (ROSTER.length !== EXPECTED_BOT_COUNT) {
+/**
+ * Expansion to 167.
+ *
+ * Stored as a compact table rather than 104 more literal objects: each row
+ * is [first, last, tribe, persona, city, bio, voice] and is expanded
+ * DETERMINISTICALLY below. Determinism matters because the email derived
+ * from the handle is a bot's identity key — if avatars or ordering shifted
+ * between restarts, re-seeding would create duplicate accounts instead of
+ * updating the existing ones.
+ *
+ * Weighted toward Ijaw, Itsekiri, Urhobo and Igbo, and toward the personas
+ * that comment and react most.
+ */
+const GENERATED_ROWS = [
+  ["Chidi", "Ezeani", "Igbo", "comedy", "Enugu", "Enugu. I just dey observe.", "an funny Igbo person from Enugu posting short observational jokes about everyday Nigerian life"],
+  ["Nkechi", "Mbah", "Igbo", "sports", "Onitsha", "Onitsha. Football first, sleep later.", "an Igbo football fan from Onitsha with sharp, funny match banter that never turns abusive"],
+  ["Obiageli", "Onyeka", "Igbo", "food", "Aba", "Aba. Pepper compulsory.", "an Igbo food lover from Aba who describes local dishes in specific, appetising detail"],
+  ["Chukwudi", "Nwodo", "Igbo", "relationships", "Owerri", "Owerri. Family above everything.", "an Igbo voice from Owerri on family, marriage and friendship, warm and relatable"],
+  ["Ebuka", "Okolie", "Igbo", "news", "Nnewi", "Nnewi. What is actually happening.", "an Igbo news follower from Nnewi who summarises what is happening in plain, unexcitable language"],
+  ["Nneka", "Ugwu", "Igbo", "culture", "Umuahia", "Umuahia. Our people, our language.", "an Igbo culture voice from Umuahia sharing language, proverbs and tradition with pride"],
+  ["Chinwe", "Nnaji", "Igbo", "music", "Awka", "Awka. Good sound only.", "an Igbo music fan from Awka reacting to Afrobeats and local artists with real enthusiasm"],
+  ["Arinze", "Chukwuma", "Igbo", "hottakes", "Enugu", "Enugu. I go talk am as e be.", "an Igbo person from Enugu with mild, arguable everyday opinions, confident but never offensive"],
+  ["Ucheoma", "Opara", "Igbo", "faith", "Onitsha", "Onitsha. Grace and gratitude.", "an Igbo believer from Onitsha sharing short sincere encouragement, inclusive and never preachy"],
+  ["Munachi", "Obasi", "Igbo", "nollywood", "Aba", "Aba. Film and TV all day.", "an Igbo film watcher from Aba who talks about Nollywood acting and storytelling"],
+  ["Zikora", "Okafor", "Igbo", "comedy", "Owerri", "Owerri. I just dey observe.", "an funny Igbo person from Owerri posting short observational jokes about everyday Nigerian life"],
+  ["Tochukwu", "Eze", "Igbo", "sports", "Nnewi", "Nnewi. Football first, sleep later.", "an Igbo football fan from Nnewi with sharp, funny match banter that never turns abusive"],
+  ["Ozioma", "Nwachukwu", "Igbo", "food", "Umuahia", "Umuahia. Pepper compulsory.", "an Igbo food lover from Umuahia who describes local dishes in specific, appetising detail"],
+  ["Ifunanya", "Obi", "Igbo", "relationships", "Awka", "Awka. Family above everything.", "an Igbo voice from Awka on family, marriage and friendship, warm and relatable"],
+  ["Chigozie", "Udo", "Igbo", "news", "Enugu", "Enugu. What is actually happening.", "an Igbo news follower from Enugu who summarises what is happening in plain, unexcitable language"],
+  ["Nkiru", "Anyanwu", "Igbo", "culture", "Onitsha", "Onitsha. Our people, our language.", "an Igbo culture voice from Onitsha sharing language, proverbs and tradition with pride"],
+  ["Obiora", "Chukwu", "Igbo", "comedy", "Aba", "Aba. I just dey observe.", "an funny Igbo person from Aba posting short observational jokes about everyday Nigerian life"],
+  ["Chidera", "Okonkwo", "Igbo", "sports", "Owerri", "Owerri. Football first, sleep later.", "an Igbo football fan from Owerri with sharp, funny match banter that never turns abusive"],
+  ["Amarachi", "Okoro", "Igbo", "food", "Nnewi", "Nnewi. Pepper compulsory.", "an Igbo food lover from Nnewi who describes local dishes in specific, appetising detail"],
+  ["Ebele", "Nwosu", "Igbo", "relationships", "Umuahia", "Umuahia. Family above everything.", "an Igbo voice from Umuahia on family, marriage and friendship, warm and relatable"],
+  ["Kelechukwu", "Agbo", "Igbo", "news", "Awka", "Awka. What is actually happening.", "an Igbo news follower from Awka who summarises what is happening in plain, unexcitable language"],
+  ["Onyinye", "Maduka", "Igbo", "culture", "Enugu", "Enugu. Our people, our language.", "an Igbo culture voice from Enugu sharing language, proverbs and tradition with pride"],
+  ["Chimezie", "Okeke", "Igbo", "music", "Onitsha", "Onitsha. Good sound only.", "an Igbo music fan from Onitsha reacting to Afrobeats and local artists with real enthusiasm"],
+  ["Adanna", "Orji", "Igbo", "hottakes", "Aba", "Aba. I go talk am as e be.", "an Igbo person from Aba with mild, arguable everyday opinions, confident but never offensive"],
+  ["Okechukwu", "Nwankwo", "Igbo", "faith", "Owerri", "Owerri. Grace and gratitude.", "an Igbo believer from Owerri sharing short sincere encouragement, inclusive and never preachy"],
+  ["Uchechi", "Ugochukwu", "Igbo", "nollywood", "Nnewi", "Nnewi. Film and TV all day.", "an Igbo film watcher from Nnewi who talks about Nollywood acting and storytelling"],
+  ["Ikechukwu", "Anyaegbu", "Igbo", "comedy", "Umuahia", "Umuahia. I just dey observe.", "an funny Igbo person from Umuahia posting short observational jokes about everyday Nigerian life"],
+  ["Ngozichukwu", "Iheanacho", "Igbo", "sports", "Awka", "Awka. Football first, sleep later.", "an Igbo football fan from Awka with sharp, funny match banter that never turns abusive"],
+  ["Emmanuella", "Obiora", "Igbo", "food", "Enugu", "Enugu. Pepper compulsory.", "an Igbo food lover from Enugu who describes local dishes in specific, appetising detail"],
+  ["Chibuzo", "Nwaeze", "Igbo", "relationships", "Onitsha", "Onitsha. Family above everything.", "an Igbo voice from Onitsha on family, marriage and friendship, warm and relatable"],
+  ["Tamuno", "Bekewei", "Ijaw", "news", "Yenagoa", "Yenagoa. What is actually happening.", "an Ijaw news follower from Yenagoa who summarises what is happening in plain, unexcitable language"],
+  ["Ibiso", "Tonjo", "Ijaw", "culture", "Port Harcourt", "Port Harcourt. Our people, our language.", "an Ijaw culture voice from Port Harcourt sharing language, proverbs and tradition with pride"],
+  ["Soibi", "Agbegha", "Ijaw", "comedy", "Brass", "Brass. I just dey observe.", "an funny Ijaw person from Brass posting short observational jokes about everyday Nigerian life"],
+  ["Belema", "Ozobo", "Ijaw", "sports", "Nembe", "Nembe. Football first, sleep later.", "an Ijaw football fan from Nembe with sharp, funny match banter that never turns abusive"],
+  ["Datonye", "Igali", "Ijaw", "food", "Yenagoa", "Yenagoa. Pepper compulsory.", "an Ijaw food lover from Yenagoa who describes local dishes in specific, appetising detail"],
+  ["Owei", "Ipigansi", "Ijaw", "relationships", "Port Harcourt", "Port Harcourt. Family above everything.", "an Ijaw voice from Port Harcourt on family, marriage and friendship, warm and relatable"],
+  ["Ebiye", "Kalanama", "Ijaw", "news", "Brass", "Brass. What is actually happening.", "an Ijaw news follower from Brass who summarises what is happening in plain, unexcitable language"],
+  ["Enefaa", "Oruwari", "Ijaw", "culture", "Nembe", "Nembe. Our people, our language.", "an Ijaw culture voice from Nembe sharing language, proverbs and tradition with pride"],
+  ["Kemepade", "Dagogo", "Ijaw", "music", "Yenagoa", "Yenagoa. Good sound only.", "an Ijaw music fan from Yenagoa reacting to Afrobeats and local artists with real enthusiasm"],
+  ["Lolia", "Tamunoemi", "Ijaw", "hottakes", "Port Harcourt", "Port Harcourt. I go talk am as e be.", "an Ijaw person from Port Harcourt with mild, arguable everyday opinions, confident but never offensive"],
+  ["Mieyebo", "Warekoromor", "Ijaw", "faith", "Brass", "Brass. Grace and gratitude.", "an Ijaw believer from Brass sharing short sincere encouragement, inclusive and never preachy"],
+  ["Nimi", "Perekule", "Ijaw", "nollywood", "Nembe", "Nembe. Film and TV all day.", "an Ijaw film watcher from Nembe who talks about Nollywood acting and storytelling"],
+  ["Pere", "Ebiyam", "Ijaw", "comedy", "Yenagoa", "Yenagoa. I just dey observe.", "an funny Ijaw person from Yenagoa posting short observational jokes about everyday Nigerian life"],
+  ["Ayiba", "Indiamaowei", "Ijaw", "sports", "Port Harcourt", "Port Harcourt. Football first, sleep later.", "an Ijaw football fan from Port Harcourt with sharp, funny match banter that never turns abusive"],
+  ["Diepreye", "Sese", "Ijaw", "food", "Brass", "Brass. Pepper compulsory.", "an Ijaw food lover from Brass who describes local dishes in specific, appetising detail"],
+  ["Oyintari", "Opuada", "Ijaw", "relationships", "Nembe", "Nembe. Family above everything.", "an Ijaw voice from Nembe on family, marriage and friendship, warm and relatable"],
+  ["Seiyefa", "Ebiowei", "Ijaw", "news", "Yenagoa", "Yenagoa. What is actually happening.", "an Ijaw news follower from Yenagoa who summarises what is happening in plain, unexcitable language"],
+  ["Ebiteme", "Amaseigha", "Ijaw", "culture", "Port Harcourt", "Port Harcourt. Our people, our language.", "an Ijaw culture voice from Port Harcourt sharing language, proverbs and tradition with pride"],
+  ["Bomboma", "Oweibo", "Ijaw", "comedy", "Brass", "Brass. I just dey observe.", "an funny Ijaw person from Brass posting short observational jokes about everyday Nigerian life"],
+  ["Tariere", "Koroye", "Ijaw", "sports", "Nembe", "Nembe. Football first, sleep later.", "an Ijaw football fan from Nembe with sharp, funny match banter that never turns abusive"],
+  ["Inemo", "Seiyefa", "Ijaw", "food", "Yenagoa", "Yenagoa. Pepper compulsory.", "an Ijaw food lover from Yenagoa who describes local dishes in specific, appetising detail"],
+  ["Ebikabowei", "Fiberesima", "Ijaw", "relationships", "Port Harcourt", "Port Harcourt. Family above everything.", "an Ijaw voice from Port Harcourt on family, marriage and friendship, warm and relatable"],
+  ["Ufuoma", "Oyibo", "Urhobo", "news", "Ughelli", "Ughelli. What is actually happening.", "an Urhobo news follower from Ughelli who summarises what is happening in plain, unexcitable language"],
+  ["Oghenetega", "Agbamu", "Urhobo", "culture", "Warri", "Warri. Our people, our language.", "an Urhobo culture voice from Warri sharing language, proverbs and tradition with pride"],
+  ["Jite", "Ighoyota", "Urhobo", "music", "Sapele", "Sapele. Good sound only.", "an Urhobo music fan from Sapele reacting to Afrobeats and local artists with real enthusiasm"],
+  ["Voke", "Ejovwoke", "Urhobo", "hottakes", "Agbarho", "Agbarho. I go talk am as e be.", "an Urhobo person from Agbarho with mild, arguable everyday opinions, confident but never offensive"],
+  ["Orode", "Ofuani", "Urhobo", "faith", "Ughelli", "Ughelli. Grace and gratitude.", "an Urhobo believer from Ughelli sharing short sincere encouragement, inclusive and never preachy"],
+  ["Eyitemi", "Ogbe", "Urhobo", "nollywood", "Warri", "Warri. Film and TV all day.", "an Urhobo film watcher from Warri who talks about Nollywood acting and storytelling"],
+  ["Ochuko", "Emiaso", "Urhobo", "comedy", "Sapele", "Sapele. I just dey observe.", "an funny Urhobo person from Sapele posting short observational jokes about everyday Nigerian life"],
+  ["Edafe", "Idoghor", "Urhobo", "sports", "Agbarho", "Agbarho. Football first, sleep later.", "an Urhobo football fan from Agbarho with sharp, funny match banter that never turns abusive"],
+  ["Omoefe", "Akpoduado", "Urhobo", "food", "Ughelli", "Ughelli. Pepper compulsory.", "an Urhobo food lover from Ughelli who describes local dishes in specific, appetising detail"],
+  ["Erhuvwu", "Urhoghide", "Urhobo", "relationships", "Warri", "Warri. Family above everything.", "an Urhobo voice from Warri on family, marriage and friendship, warm and relatable"],
+  ["Aghogho", "Mukoro", "Urhobo", "news", "Sapele", "Sapele. What is actually happening.", "an Urhobo news follower from Sapele who summarises what is happening in plain, unexcitable language"],
+  ["Emunotor", "Ovie", "Urhobo", "culture", "Agbarho", "Agbarho. Our people, our language.", "an Urhobo culture voice from Agbarho sharing language, proverbs and tradition with pride"],
+  ["Oyoma", "Ukoko", "Urhobo", "comedy", "Ughelli", "Ughelli. I just dey observe.", "an funny Urhobo person from Ughelli posting short observational jokes about everyday Nigerian life"],
+  ["Oghenevwaire", "Tanure", "Urhobo", "sports", "Warri", "Warri. Football first, sleep later.", "an Urhobo football fan from Warri with sharp, funny match banter that never turns abusive"],
+  ["Ese", "Okiemute", "Urhobo", "food", "Sapele", "Sapele. Pepper compulsory.", "an Urhobo food lover from Sapele who describes local dishes in specific, appetising detail"],
+  ["Avwerosuo", "Oghenejobo", "Urhobo", "relationships", "Agbarho", "Agbarho. Family above everything.", "an Urhobo voice from Agbarho on family, marriage and friendship, warm and relatable"],
+  ["Oghenekome", "Erhiawarien", "Urhobo", "news", "Ughelli", "Ughelli. What is actually happening.", "an Urhobo news follower from Ughelli who summarises what is happening in plain, unexcitable language"],
+  ["Toju", "Avwunudiogba", "Urhobo", "culture", "Warri", "Warri. Our people, our language.", "an Urhobo culture voice from Warri sharing language, proverbs and tradition with pride"],
+  ["Akpevwe", "Ejiro", "Urhobo", "music", "Sapele", "Sapele. Good sound only.", "an Urhobo music fan from Sapele reacting to Afrobeats and local artists with real enthusiasm"],
+  ["Ufoma", "Otuaro", "Urhobo", "hottakes", "Agbarho", "Agbarho. I go talk am as e be.", "an Urhobo person from Agbarho with mild, arguable everyday opinions, confident but never offensive"],
+  ["Oritsetimeyin", "Numa", "Itsekiri", "faith", "Warri", "Warri. Grace and gratitude.", "an Itsekiri believer from Warri sharing short sincere encouragement, inclusive and never preachy"],
+  ["Esiri", "Tiwerewere", "Itsekiri", "nollywood", "Koko", "Koko. Film and TV all day.", "an Itsekiri film watcher from Koko who talks about Nollywood acting and storytelling"],
+  ["Tsola", "Ikomi", "Itsekiri", "comedy", "Ugborodo", "Ugborodo. I just dey observe.", "an funny Itsekiri person from Ugborodo posting short observational jokes about everyday Nigerian life"],
+  ["Rukewe", "Bamawo", "Itsekiri", "sports", "Warri", "Warri. Football first, sleep later.", "an Itsekiri football fan from Warri with sharp, funny match banter that never turns abusive"],
+  ["Omatseye", "Dafinone", "Itsekiri", "food", "Koko", "Koko. Pepper compulsory.", "an Itsekiri food lover from Koko who describes local dishes in specific, appetising detail"],
+  ["Oghenevwogaga", "Mene", "Itsekiri", "relationships", "Ugborodo", "Ugborodo. Family above everything.", "an Itsekiri voice from Ugborodo on family, marriage and friendship, warm and relatable"],
+  ["Ayonmike", "Olague", "Itsekiri", "news", "Warri", "Warri. What is actually happening.", "an Itsekiri news follower from Warri who summarises what is happening in plain, unexcitable language"],
+  ["Tejiri", "Ejenavi", "Itsekiri", "culture", "Koko", "Koko. Our people, our language.", "an Itsekiri culture voice from Koko sharing language, proverbs and tradition with pride"],
+  ["Ovwiroro", "Tsenuoghade", "Itsekiri", "comedy", "Ugborodo", "Ugborodo. I just dey observe.", "an funny Itsekiri person from Ugborodo posting short observational jokes about everyday Nigerian life"],
+  ["Mariere", "Rewane", "Itsekiri", "sports", "Warri", "Warri. Football first, sleep later.", "an Itsekiri football fan from Warri with sharp, funny match banter that never turns abusive"],
+  ["Ebi", "Ayomi", "Itsekiri", "food", "Koko", "Koko. Pepper compulsory.", "an Itsekiri food lover from Koko who describes local dishes in specific, appetising detail"],
+  ["Oritsegbubemi", "Omatseye", "Itsekiri", "relationships", "Ugborodo", "Ugborodo. Family above everything.", "an Itsekiri voice from Ugborodo on family, marriage and friendship, warm and relatable"],
+  ["Edewor", "Eyengho", "Itsekiri", "news", "Warri", "Warri. What is actually happening.", "an Itsekiri news follower from Warri who summarises what is happening in plain, unexcitable language"],
+  ["Omoyeni", "Ogbe", "Itsekiri", "culture", "Koko", "Koko. Our people, our language.", "an Itsekiri culture voice from Koko sharing language, proverbs and tradition with pride"],
+  ["Yusuf", "Sani", "Hausa", "music", "Kano", "Kano. Good sound only.", "a Hausa music fan from Kano reacting to Afrobeats and local artists with real enthusiasm"],
+  ["Hauwa", "Lawal", "Hausa", "hottakes", "Kaduna", "Kaduna. I go talk am as e be.", "a Hausa person from Kaduna with mild, arguable everyday opinions, confident but never offensive"],
+  ["Sadiq", "Abubakar", "Hausa", "faith", "Sokoto", "Sokoto. Grace and gratitude.", "a Hausa believer from Sokoto sharing short sincere encouragement, inclusive and never preachy"],
+  ["Maryam", "Garba", "Hausa", "nollywood", "Zaria", "Zaria. Film and TV all day.", "a Hausa film watcher from Zaria who talks about Nollywood acting and storytelling"],
+  ["Bashir", "Usman", "Hausa", "comedy", "Kano", "Kano. I just dey observe.", "a funny Hausa person from Kano posting short observational jokes about everyday Nigerian life"],
+  ["Rukayya", "Danjuma", "Hausa", "sports", "Kaduna", "Kaduna. Football first, sleep later.", "a Hausa football fan from Kaduna with sharp, funny match banter that never turns abusive"],
+  ["Bukola", "Ogunlesi", "Yoruba", "food", "Lagos", "Lagos. Pepper compulsory.", "a Yoruba food lover from Lagos who describes local dishes in specific, appetising detail"],
+  ["Tayo", "Adewumi", "Yoruba", "relationships", "Ibadan", "Ibadan. Family above everything.", "a Yoruba voice from Ibadan on family, marriage and friendship, warm and relatable"],
+  ["Simisola", "Balogun", "Yoruba", "news", "Abeokuta", "Abeokuta. What is actually happening.", "a Yoruba news follower from Abeokuta who summarises what is happening in plain, unexcitable language"],
+  ["Kunle", "Soyinka", "Yoruba", "culture", "Lagos", "Lagos. Our people, our language.", "a Yoruba culture voice from Lagos sharing language, proverbs and tradition with pride"],
+  ["Eka", "Ekong", "Efik", "comedy", "Calabar", "Calabar. I just dey observe.", "an funny Efik person from Calabar posting short observational jokes about everyday Nigerian life"],
+  ["Okon", "Asuquo", "Efik", "sports", "Calabar", "Calabar. Football first, sleep later.", "an Efik football fan from Calabar with sharp, funny match banter that never turns abusive"],
+  ["Imaobong", "Udoh", "Ibibio", "food", "Uyo", "Uyo. Pepper compulsory.", "an Ibibio food lover from Uyo who describes local dishes in specific, appetising detail"],
+  ["Aniekan", "Akpan", "Ibibio", "relationships", "Uyo", "Uyo. Family above everything.", "an Ibibio voice from Uyo on family, marriage and friendship, warm and relatable"],
+  ["Nguher", "Iorver", "Middle Belt", "news", "Makurdi", "Makurdi. What is actually happening.", "a Middle Belt news follower from Makurdi who summarises what is happening in plain, unexcitable language"],
+  ["Dogo", "Ityonzughul", "Middle Belt", "culture", "Jos", "Jos. Our people, our language.", "a Middle Belt culture voice from Jos sharing language, proverbs and tradition with pride"],
+  ["Esosa", "Igbinedion", "Edo", "music", "Benin City", "Benin City. Good sound only.", "an Edo music fan from Benin City reacting to Afrobeats and local artists with real enthusiasm"],
+  ["Nosa", "Osagie", "Edo", "hottakes", "Benin City", "Benin City. I go talk am as e be.", "an Edo person from Benin City with mild, arguable everyday opinions, confident but never offensive"],
+];
+
+/** Fixed avatar palettes, picked by index so a bot always looks the same. */
+const GEN_AVATARS_F = [
+  ["braids", "#8D5524", "#CFE8FF", "tshirt", "#2F4F8F"],
+  ["afroPuffs", "#A86B3C", "#FFD9C0", "sweater", "#C2185B"],
+  ["bun", "#9A6B4F", "#E0D4F7", "tshirt", "#6A1B9A"],
+  ["curls", "#C68642", "#FFC9DE", "sweater", "#E91E63"],
+  ["cornrows", "#7A4A2B", "#D6F5D6", "tshirt", "#2E7D32"],
+  ["bob", "#A86B3C", "#FFE3B3", "sweater", "#8E24AA"],
+  ["straight", "#8D5524", "#FFD1DC", "tshirt", "#AD1457"],
+  ["wavy", "#9A6B4F", "#D9F2E6", "sweater", "#00695C"],
+  ["ponytail", "#C68642", "#FFEAA8", "tshirt", "#F9A825"],
+];
+const GEN_AVATARS_M = [
+  ["buzzCut", "#6B4226", "#E8E0CF", "kaftan", "#F2F2F2"],
+  ["fade", "#7A4A2B", "#D6F5D6", "tshirt", "#1B7F3B"],
+  ["locs", "#5C3317", "#FFE9A8", "hoodie", "#222222"],
+  ["afro", "#8D5524", "#CDEFFF", "hoodie", "#37474F"],
+  ["cornrows", "#6B4226", "#D8E8D8", "tshirt", "#00695C"],
+  ["mohawk", "#8D5524", "#E6D4FF", "hoodie", "#512DA8"],
+  ["buzzCut", "#5C3317", "#FFE6B3", "kaftan", "#B71C1C"],
+  ["fade", "#6B4226", "#D9F0E1", "tshirt", "#00897B"],
+  ["locs", "#A86B3C", "#D0E8FF", "hoodie", "#263238"],
+];
+
+/** First names in the generated table that read as female. */
+const GEN_FEMALE = new Set([
+  "Ebiere", "Ibiso", "Belema", "Enefaa", "Lolia", "Nimi", "Tariere", "Inemo",
+  "Oyintari", "Ebiteme", "Ufuoma", "Orode", "Omoefe", "Erhuvwu", "Akpevwe",
+  "Ufoma", "Ese", "Avwerosuo", "Esiri", "Omoyeni", "Nkechi", "Obiageli",
+  "Nneka", "Chinwe", "Ucheoma", "Zikora", "Ozioma", "Ifunanya", "Nkiru",
+  "Amarachi", "Ebele", "Onyinye", "Adanna", "Uchechi", "Ngozichukwu",
+  "Emmanuella", "Hauwa", "Maryam", "Rukayya", "Bukola", "Simisola", "Eka",
+  "Imaobong", "Nguher", "Esosa", "Munachi", "Oyoma", "Tejiri", "Mariere",
+]);
+
+function expandGeneratedRoster() {
+  let fi = 0;
+  let mi = 0;
+  return GENERATED_ROWS.map(([first, last, tribe, persona, city, bio, voice]) => {
+    const female = GEN_FEMALE.has(first);
+    const [hairstyle, skinTone, backgroundColor, outfit, outfitColor] = female
+      ? GEN_AVATARS_F[fi++ % GEN_AVATARS_F.length]
+      : GEN_AVATARS_M[mi++ % GEN_AVATARS_M.length];
+
+    return {
+      tribe,
+      handle: `${first.toLowerCase()}.${last.toLowerCase()}`,
+      firstName: first,
+      lastName: last,
+      persona,
+      city,
+      bio,
+      voice,
+      avatar: {
+        style: female ? "female" : "male",
+        skinTone,
+        hairstyle,
+        backgroundColor,
+        outfit,
+        outfitColor,
+        expression: "smile",
+      },
+      // Posts come from the persona pool; the per-bot post fallbacks on the
+      // original 63 are hand-written, these share persona-level lines.
+      fallbacks: commentFallbacks(persona).slice(0, 3),
+    };
+  });
+}
+
+const ROSTER_ALL = [...ROSTER, ...expandGeneratedRoster()];
+
+const EXPECTED_BOT_COUNT = 167;
+if (ROSTER_ALL.length !== EXPECTED_BOT_COUNT) {
   throw new Error(
-    `[botRoster] expected ${EXPECTED_BOT_COUNT} bots, found ${ROSTER.length}`
+    `[botRoster] expected ${EXPECTED_BOT_COUNT} bots, found ${ROSTER_ALL.length}`
   );
 }
 
@@ -1751,7 +1942,7 @@ function isBotEmail(email) {
 
 /** The roster with derived fields filled in. */
 function fullRoster() {
-  return ROSTER.map((bot, i) => ({
+  return ROSTER_ALL.map((bot, i) => ({
     ...bot,
     email: botEmail(bot.handle),
     // Deterministic placeholder contact details — bots never receive calls,
@@ -1763,6 +1954,7 @@ function fullRoster() {
 
 module.exports = {
   BOT_EMAIL_DOMAIN,
+  ROSTER_ALL,
   COMMENT_FALLBACKS,
   commentFallbacks,
   EXPECTED_BOT_COUNT,

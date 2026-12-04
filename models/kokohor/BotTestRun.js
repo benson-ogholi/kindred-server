@@ -59,6 +59,10 @@ const BotTestRunSchema = new mongoose.Schema(
      * rather than sweeping the feed. The runner then only comments on
      * this item, and spaces the comments across `windowMinutes`.
      */
+    // When true this run bypasses the 5-minute per-post comment floor.
+    // Stored on the run (not a hidden argument) so the admin UI can label
+    // the run and a fast run is never mistaken for normal pacing.
+    fastMode: { type: Boolean, default: false },
     targetContentId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "UnifiedContent",

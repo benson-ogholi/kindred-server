@@ -5,6 +5,7 @@ const BotSettings = require("../../models/kokohor/BotSettings");
 const Trend = require("../../models/kokohor/Trend");
 const { chatCompletion } = require("./aiProvider");
 const pacing = require("./botPacing");
+const BotPostPacing = require("../../models/kokohor/BotPostPacing");
 const { humanizeTypos } = require("./humanize");
 const {
   fullRoster,
@@ -1021,8 +1022,19 @@ async function actComment(candidates, botUsers, rosterByEmail, settings, opts = 
   const botIdSet = new Set(botUsers.map((u) => String(u._id)));
   const hourAgo = Date.now() - 60 * 60 * 1000;
 
+  // A post must have existed for at least the minimum gap before bots may
+  // comment on it at all. This is what stops a bot posting and commenting
+  // in the same breath, and it applies to bot-authored posts too.
+  //
+  // `fastMode` is only ever set by the admin test runner / campaign tools,
+  // and is surfaced in their UI — the floor is never silently skipped.
+  const gapMs = opts.fastMode ? 0 : BotPostPacing.MIN_GAP_MS;
+
   const usable = candidates.filter(({ item, analysis }) => {
     if (!analysis.engageable) return false;
+    if (gapMs && !BotPostPacing.postAgeOk(item.createdAt, { gapMs })) {
+      return false;
+    }
     const botComments = (item.comments || []).filter((c) =>
       botIdSet.has(String(c.author))
     );
@@ -1088,48 +1100,75 @@ async function actComment(candidates, botUsers, rosterByEmail, settings, opts = 
     const existingTexts = comments.map((c) => c.text).filter(Boolean);
     const existingNormalized = new Set(existingTexts.map(normalizeComment));
 
-    const { text, source } = await composeComment(
-      profile,
-      persona,
-      item,
-      analysis,
-      settings,
-      {
-        position: comments.length,
-        existingTexts: existingTexts.slice(-6),
+    // Reserve this post BEFORE the AI call. composeComment can take
+    // several seconds, and that gap is exactly where two concurrent ticks
+    // would otherwise both decide this post was free and both write to it.
+    // The claim is one atomic database update, so only one tick wins.
+    const claimedAt = new Date();
+    const claim = gapMs
+      ? await BotPostPacing.tryClaim(item._id, { gapMs, now: claimedAt })
+      : { claimed: true, previousAt: null };
+    if (!claim.claimed) continue;
+
+    // Tracks whether the claim was actually spent. Anything that bails out
+    // after claiming has to give it back, or one skipped post would block
+    // itself for the full gap over a duplicate line.
+    let wrote = false;
+    try {
+      const { text, source } = await composeComment(
+        profile,
+        persona,
+        item,
+        analysis,
+        settings,
+        {
+          position: comments.length,
+          existingTexts: existingTexts.slice(-6),
+        }
+      );
+
+      // Reject a repeat on this post AND a repeat anywhere else recently.
+      // The second check is the one that matters: the same canned line
+      // showing up on post after post is what reads as spam.
+      const key = normalizeComment(text);
+      if (
+        existingNormalized.has(key) ||
+        usedAcrossFeed.has(key) ||
+        wasRecentlyPosted(text)
+      ) {
+        continue;
       }
-    );
+      rememberPostedText(text);
 
-    // Reject a repeat on this post AND a repeat anywhere else recently.
-    // The second check is the one that matters: the same canned line
-    // showing up on post after post is what reads as spam.
-    const key = normalizeComment(text);
-    if (
-      existingNormalized.has(key) ||
-      usedAcrossFeed.has(key) ||
-      wasRecentlyPosted(text)
-    ) {
-      continue;
-    }
-    rememberPostedText(text);
-
-    // Typos go on last — after the duplicate check above, so dedupe still
-    // compares clean text and a slip can't let a near-duplicate through.
-    await UnifiedContent.updateOne(
-      { _id: item._id },
-      {
-        $push: {
-          comments: {
-            author: botUser._id,
-            text: humanizeTypos(text),
-            parent: null,
-            mentions: [],
-            createdAt: new Date(),
+      // Typos go on last — after the duplicate check above, so dedupe still
+      // compares clean text and a slip can't let a near-duplicate through.
+      await UnifiedContent.updateOne(
+        { _id: item._id },
+        {
+          $push: {
+            comments: {
+              author: botUser._id,
+              text: humanizeTypos(text),
+              parent: null,
+              mentions: [],
+              createdAt: new Date(),
+            },
           },
-        },
+        }
+      );
+      wrote = true;
+      return { kind: "comment", source, topic: analysis.topic, itemId: item._id };
+    } finally {
+      // Runs on the duplicate `continue`, on a thrown error, and not on
+      // the success path — `wrote` is already true by then.
+      if (!wrote && gapMs) {
+        try {
+          await BotPostPacing.release(item._id, claimedAt, claim.previousAt);
+        } catch (err) {
+          console.error("[botEngine] pacing release failed:", err?.message || err);
+        }
       }
-    );
-    return { kind: "comment", source, topic: analysis.topic, itemId: item._id };
+    }
   }
   return null;
 }
@@ -1380,7 +1419,7 @@ async function actFamilyShare(botUsers, rosterByEmail) {
  * asking for 80 comments on a post has overridden that judgement
  * deliberately.
  */
-async function commentOnSpecificPost(contentId, ctx) {
+async function commentOnSpecificPost(contentId, ctx, opts = {}) {
   const item = await UnifiedContent.findById(contentId).select(
     "_id type title body meta comments reactions author repostOf family createdAt"
   );
@@ -1391,6 +1430,22 @@ async function commentOnSpecificPost(contentId, ctx) {
     return { skipped: true, reason: "topic not suitable for bot engagement" };
   }
 
+  // Report the pacing reason precisely rather than letting it fall through
+  // to the generic "no eligible bot" below — an admin watching a campaign
+  // stall needs to know it is the 5-minute floor, not a broken roster.
+  const gapMs = opts.fastMode ? 0 : BotPostPacing.MIN_GAP_MS;
+  if (gapMs) {
+    const waitMs = BotPostPacing.msUntilPostEligible(item.createdAt, { gapMs });
+    if (waitMs > 0) {
+      return {
+        skipped: true,
+        pacing: true,
+        waitMs,
+        reason: `post is too new — bots may comment in ${Math.ceil(waitMs / 1000)}s`,
+      };
+    }
+  }
+
   // A one-item pool. actComment's own hourly and per-bot limits still
   // apply; the campaign's pacing is what keeps it under them.
   const pool = [{ item, analysis, isHumanAuthored: true }];
@@ -1399,9 +1454,31 @@ async function commentOnSpecificPost(contentId, ctx) {
     ctx.botUsers,
     ctx.rosterByEmail,
     ctx.settings,
-    { ignoreItemTarget: true }
+    { ignoreItemTarget: true, fastMode: !!opts.fastMode }
   );
-  return result || { skipped: true, reason: "no eligible bot or duplicate" };
+  if (result) return result;
+
+  // Distinguish "the gap hasn't elapsed" from "nothing to say".
+  if (gapMs) {
+    const row = await BotPostPacing.findOne({ post: item._id }).select(
+      "lastCommentAt"
+    );
+    const last = row?.lastCommentAt
+      ? new Date(row.lastCommentAt).getTime()
+      : 0;
+    const waitMs = last ? Math.max(0, last + gapMs - Date.now()) : 0;
+    if (waitMs > 0) {
+      return {
+        skipped: true,
+        pacing: true,
+        waitMs,
+        reason: `last bot comment on this post was under 5 minutes ago — next in ${Math.ceil(
+          waitMs / 1000
+        )}s`,
+      };
+    }
+  }
+  return { skipped: true, reason: "no eligible bot or duplicate" };
 }
 
 /* ───────────────────── single action (shared code path) ───────────────── */
@@ -1480,7 +1557,12 @@ async function performAction(action, ctx, opts = {}) {
     const made = await createBotPoll(idByEmail, family, rosterByEmail, settings);
     result = made ? { kind: "poll", source: made.source, persona: made.persona } : null;
   } else if (action === "comment") {
-    result = await actComment(pool, botUsers, rosterByEmail, settings);
+    // `fastMode` comes from the admin test runner only. `ignorePacing`
+    // already means "this is a deliberate admin test", so it carries the
+    // same intent through to the per-post floor.
+    result = await actComment(pool, botUsers, rosterByEmail, settings, {
+      fastMode: !!(opts.fastMode || opts.ignorePostGap),
+    });
   } else if (action === "react") {
     result = await actReact(pool, botUsers, rosterByEmail);
   } else if (action === "vote") {

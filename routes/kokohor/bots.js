@@ -1,4 +1,5 @@
 const express = require("express");
+const BotPostPacing = require("../../models/kokohor/BotPostPacing");
 const router = express.Router();
 
 const { protect } = require("../../middlewares/kokohor/authMiddleware");
@@ -22,6 +23,11 @@ const {
 } = require("../../utils/kokohor/botTestRunner");
 const { providerStatus, PROVIDERS } = require("../../utils/kokohor/aiProvider");
 const pacing = require("../../utils/kokohor/botPacing");
+const {
+  getCallSettings,
+  invalidateCallSettingsCache,
+} = require("../../utils/kokohor/callGate");
+const featureFlags = require("../../utils/kokohor/featureFlags");
 const {
   seedBots,
   runBotCycle,
@@ -52,6 +58,7 @@ const serializeRun = (run) => ({
   types: run.types,
   pacingMs: run.pacingMs,
   targetContentId: run.targetContentId || null,
+  fastMode: !!run.fastMode,
   windowMinutes: run.windowMinutes || null,
   currentActivity: run.currentActivity,
   cancelRequested: run.cancelRequested,
@@ -150,6 +157,9 @@ router.get("/settings", protect, async (req, res) => {
         purgeAfterDays: PURGE_AFTER_DAYS,
         botProvider: s.botProvider || "grok",
         postSpacing: s.postSpacing || "x1_5",
+        callsEnabled: s.callsEnabled !== false,
+        callsDisabledMessage: s.callsDisabledMessage,
+        callsToggledBy: s.callsToggledBy,
         postSpacingPresets: Object.entries(
           BotSettingsModel.POST_SPACING_PRESETS || {}
         ).map(([key, v]) => ({ key, label: v.label })),
@@ -361,6 +371,174 @@ router.post("/purge", protect, requireAuthorizedSender, async (req, res) => {
   }
 });
 
+/* ───────────────────────────── feature toggles ────────────────────────── */
+
+/**
+ * GET /api/v1/bots/features
+ * Any signed-in user: the app needs the flags to hide disabled entry
+ * points. Returns a plain { key: boolean } map, plus the labelled list
+ * when the caller may manage them.
+ */
+router.get("/features", protect, async (req, res) => {
+  try {
+    const flags = await featureFlags.getFlags();
+    const canManage = isAuthorizedSender(req.user?.email);
+    res.json({
+      success: true,
+      features: flags,
+      canManage,
+      ...(canManage ? { catalog: await featureFlags.describeFlags() } : {}),
+    });
+  } catch (err) {
+    console.error("[bots.getFeatures]", err);
+    // Fail open: a read failure must not black out the UI.
+    res.json({ success: true, features: {}, canManage: false });
+  }
+});
+
+/**
+ * PATCH /api/v1/bots/features
+ * Admin only. Body: { features: { calls: false, polls: true } }
+ * Unknown keys are rejected rather than silently stored.
+ */
+router.patch("/features", protect, requireAuthorizedSender, async (req, res) => {
+  try {
+    const incoming = req.body?.features;
+    if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
+      return res.status(400).json({
+        success: false,
+        message: "features must be an object of { key: boolean }",
+      });
+    }
+
+    const unknown = Object.keys(incoming).filter(
+      (k) => !featureFlags.FEATURE_KEYS.includes(k)
+    );
+    if (unknown.length) {
+      return res.status(400).json({
+        success: false,
+        message: `Unknown feature(s): ${unknown.join(", ")}. Valid keys: ${featureFlags.FEATURE_KEYS.join(", ")}`,
+      });
+    }
+    const nonBool = Object.entries(incoming).filter(
+      ([, v]) => typeof v !== "boolean"
+    );
+    if (nonBool.length) {
+      return res.status(400).json({
+        success: false,
+        message: `Feature values must be true or false (${nonBool.map(([k]) => k).join(", ")})`,
+      });
+    }
+
+    const s = await BotSettings.getSettings();
+    const merged = { ...featureFlags.normalize(s.features), ...incoming };
+    s.features = merged;
+    s.featuresToggledBy = req.user.email;
+    s.featuresToggledAt = new Date();
+    // Mixed paths need an explicit mark or Mongoose will not persist them.
+    s.markModified("features");
+    await s.save();
+
+    featureFlags.invalidateCache();
+    invalidateCallSettingsCache();
+
+    // Push to open apps so a toggle takes effect without a restart.
+    const io = req.app.get("io");
+    if (io) io.emit("kokohor-features", { features: merged });
+
+    const changed = Object.entries(incoming)
+      .map(([k, v]) => `${k}=${v ? "on" : "off"}`)
+      .join(", ");
+    console.log(`🎛️ [features] ${req.user.email} set ${changed}`);
+
+    res.json({
+      success: true,
+      features: merged,
+      catalog: await featureFlags.describeFlags(),
+    });
+  } catch (err) {
+    console.error("[bots.setFeatures]", err);
+    res.status(500).json({ success: false, message: "Failed to update features" });
+  }
+});
+
+/* ─────────────────────────── calls kill-switch ────────────────────────── */
+
+/**
+ * GET /api/v1/bots/call-settings
+ * Readable by ANY signed-in user — the app needs it to hide call buttons.
+ * Only the flag and the notice are exposed, never who toggled it.
+ */
+router.get("/call-settings", protect, async (req, res) => {
+  try {
+    const { callsEnabled, message } = await getCallSettings();
+    res.json({ success: true, callsEnabled, message });
+  } catch (err) {
+    console.error("[bots.callSettings]", err);
+    // Fail open — a settings read failure shouldn't hide the call button.
+    res.json({ success: true, callsEnabled: true, message: null });
+  }
+});
+
+/**
+ * PATCH /api/v1/bots/call-settings
+ * Admin only. Turns calling on or off app-wide, effective immediately.
+ */
+router.patch(
+  "/call-settings",
+  protect,
+  requireAuthorizedSender,
+  async (req, res) => {
+    try {
+      const { callsEnabled, message } = req.body || {};
+      if (typeof callsEnabled !== "boolean") {
+        return res
+          .status(400)
+          .json({ success: false, message: "callsEnabled must be true or false" });
+      }
+
+      const s = await BotSettings.getSettings();
+      s.callsEnabled = callsEnabled;
+      if (typeof message === "string" && message.trim()) {
+        s.callsDisabledMessage = message.trim().slice(0, 300);
+      }
+      s.callsToggledBy = req.user.email;
+      s.callsToggledAt = new Date();
+      await s.save();
+
+      // The gate caches for a few seconds; clear it so the change is live
+      // now rather than after the next expiry.
+      invalidateCallSettingsCache();
+
+      // Tell connected clients immediately so open apps update without a
+      // restart, and anyone mid-call learns why it is ending.
+      const io = req.app.get("io");
+      if (io) {
+        io.emit("kokohor-call-settings", {
+          callsEnabled: s.callsEnabled,
+          message: s.callsDisabledMessage,
+        });
+      }
+
+      console.log(
+        `📞 [calls] ${req.user.email} turned calling ${callsEnabled ? "ON" : "OFF"}`
+      );
+      res.json({
+        success: true,
+        callsEnabled: s.callsEnabled,
+        message: s.callsDisabledMessage,
+        toggledBy: s.callsToggledBy,
+        toggledAt: s.callsToggledAt,
+      });
+    } catch (err) {
+      console.error("[bots.setCallSettings]", err);
+      res
+        .status(500)
+        .json({ success: false, message: "Failed to update call settings" });
+    }
+  }
+);
+
 /* ────────────────────────── admin test runner ─────────────────────────── */
 
 /**
@@ -423,9 +601,15 @@ router.post(
   requireAuthorizedSender,
   async (req, res) => {
     try {
-      const { contentId, total, windowMinutes = 60 } = req.body || {};
+      const {
+        contentId,
+        total,
+        windowMinutes = 60,
+        fastMode = false,
+      } = req.body || {};
       const n = Number(total);
       const win = Number(windowMinutes);
+      const fast = fastMode === true || fastMode === "true";
 
       if (!contentId) {
         return res
@@ -454,11 +638,36 @@ router.post(
           .json({ success: false, message: "Post not found" });
       }
 
+      // Every comment in a campaign lands on the SAME post, so the
+      // 5-minute per-post floor caps how many can fit in the window.
+      // Without this check the run would accept 100-in-an-hour, then
+      // stall after 12 and look broken. Say so up front instead.
+      if (!fast) {
+        const floorMs = BotPostPacing.MIN_GAP_MS;
+        const maxUnderFloor = Math.floor((win * 60 * 1000) / floorMs) + 1;
+        if (n > maxUnderFloor) {
+          const minutesNeeded = Math.ceil(((n - 1) * floorMs) / 60000);
+          return res.status(400).json({
+            success: false,
+            message:
+              `The 5-minute gap between comments on one post allows at most ` +
+              `${maxUnderFloor} comment${maxUnderFloor === 1 ? "" : "s"} in ` +
+              `${win} minute${win === 1 ? "" : "s"}. Either widen the window to ` +
+              `${minutesNeeded} minutes, lower the total to ${maxUnderFloor}, ` +
+              `or set fastMode to test without the floor.`,
+            maxUnderFloor,
+            minutesNeeded,
+            floorSeconds: floorMs / 1000,
+          });
+        }
+      }
+
       const result = await startRun({
         total: n,
         startedBy: req.user.email,
         targetContentId: target._id,
         windowMinutes: win,
+        fastMode: fast,
       });
       if (result.error) {
         return res.status(409).json({

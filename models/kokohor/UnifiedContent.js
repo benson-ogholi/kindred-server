@@ -162,6 +162,16 @@ const UnifiedContentSchema = new mongoose.Schema(
     },
 
     author: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+
+    /**
+     * Client-generated id for an offline-queued send.
+     *
+     * The app assigns this before the message leaves the device, so a
+     * retry after a dropped connection carries the same value and can be
+     * recognised as the SAME message rather than a second one. Absent for
+     * anything composed online in the normal way.
+     */
+    clientTempId: { type: String, default: null },
     authorSnapshot: { type: AuthorSnapshotSchema, default: null },
 
     /* 🚩 MODERATION */
@@ -302,6 +312,23 @@ UnifiedContentSchema.post("findOneAndUpdate", hydrateDeletedAuthors);
 UnifiedContentSchema.post("save", hydrateDeletedAuthors);
 
 UnifiedContentSchema.index({ isFlagged: 1, flagCount: -1, createdAt: -1 });
+
+/**
+ * Idempotency for offline-queued sends.
+ *
+ * Scoped to (author, clientTempId) rather than clientTempId alone: the id
+ * is generated on a device and two devices could in principle mint the
+ * same string, which must not let one user's retry collide with another's
+ * message.
+ *
+ * Partial, so the millions of rows with no clientTempId are not indexed
+ * and `null` never collides with `null` — a plain unique index would
+ * reject every normal post after the first.
+ */
+UnifiedContentSchema.index(
+  { author: 1, clientTempId: 1 },
+  { unique: true, partialFilterExpression: { clientTempId: { $type: "string" } } }
+);
 
 UnifiedContentSchema.statics.FLAG_REASONS = FLAG_REASONS;
 UnifiedContentSchema.statics.TYPES = TYPES;

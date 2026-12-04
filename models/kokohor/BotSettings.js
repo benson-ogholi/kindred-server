@@ -54,6 +54,36 @@ const BotSettingsSchema = new mongoose.Schema(
       default: false,
     },
     /**
+     * Master switch for voice/video calling. Lives here because this is
+     * already the app-wide settings singleton with an admin surface and a
+     * server-enforced gate — a second model would duplicate both.
+     *
+     * When false: no call may be started, answered or signalled. Chat,
+     * feed and everything else are untouched.
+     */
+    callsEnabled: {
+      type: Boolean,
+      default: true,
+    },
+    callsDisabledMessage: {
+      type: String,
+      default: "Calling is temporarily unavailable. Please try again later.",
+    },
+    /**
+     * App-wide feature toggles, keyed by the registry in
+     * utils/kokohor/featureFlags.js. Mixed rather than a fixed shape so a
+     * new flag needs no migration — an absent key reads as enabled.
+     */
+    features: {
+      type: mongoose.Schema.Types.Mixed,
+      default: () => ({}),
+    },
+    featuresToggledBy: { type: String, default: null },
+    featuresToggledAt: { type: Date, default: null },
+
+    callsToggledBy: { type: String, default: null },
+    callsToggledAt: { type: Date, default: null },
+    /**
      * Which AI writes the bots' content. Defaults to Grok; if the chosen
      * provider has no API key configured, utils/kokohor/aiProvider.js falls
      * over to the other one rather than dropping to canned text.

@@ -154,6 +154,9 @@ exports.create = async (req, res) => {
       title,
       body,
       videoUrl,
+      // Set by the offline outbox so a retried send is recognised as the
+      // same message. Normal online composes omit it.
+      clientTempId = null,
     } = req.body;
     // JSON body: already real types. Multipart body (req.files present):
     // these two arrive JSON-encoded strings — see parseJsonField's comment.
@@ -186,6 +189,31 @@ exports.create = async (req, res) => {
       files: (req.files || []).map((f) => ({ field: f.fieldname, name: f.originalname, size: f.size })),
     });
 
+    // IDEMPOTENCY — before doing any work, including media uploads.
+    //
+    // A queued message whose first attempt actually reached the server but
+    // whose acknowledgement was lost will be retried with the same
+    // clientTempId. Returning the row that already exists makes the retry
+    // a no-op from the user's side: they get the real message back, the
+    // outbox marks it sent, and nothing is duplicated.
+    //
+    // 200 rather than 201: nothing was created by THIS request.
+    if (clientTempId) {
+      const existing = await UnifiedContent.findOne({
+        author: req.user._id,
+        clientTempId: String(clientTempId),
+      }).populate(
+        "author",
+        "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"
+      );
+      if (existing) {
+        // Same envelope as the 201 below (`{ content }`) — the client reads
+        // `res.data.content`, so a bare object here would arrive undefined
+        // and the outbox would treat a delivered message as a failure.
+        return res.status(200).json({ content: existing, duplicate: true });
+      }
+    }
+
     const { images, voiceNote } = await uploadedMediaFields(req, type, req.body.images, req.body.voiceNote);
 
     console.log("[POST_SERVER] resolved media — images:", JSON.stringify(images ?? null), "voiceNote:", JSON.stringify(voiceNote ?? null));
@@ -203,6 +231,7 @@ exports.create = async (req, res) => {
       videoUrl,
       voiceNote,
       meta,
+      clientTempId: clientTempId ? String(clientTempId) : null,
     });
 
     await content.populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
@@ -274,6 +303,30 @@ exports.create = async (req, res) => {
 
     res.status(201).json({ content });
   } catch (err) {
+    // Lost the idempotency race: two retries of the same queued message
+    // arrived close enough together that both passed the pre-check above,
+    // and this one hit the unique (author, clientTempId) index.
+    //
+    // The other request created the message, so this is a success from the
+    // caller's point of view — returning 500 here would make the outbox
+    // mark a delivered message as failed and offer a retry that could
+    // never succeed.
+    if (err?.code === 11000 && req.body?.clientTempId) {
+      try {
+        const existing = await UnifiedContent.findOne({
+          author: req.user._id,
+          clientTempId: String(req.body.clientTempId),
+        }).populate(
+          "author",
+          "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"
+        );
+        if (existing) {
+          return res.status(200).json({ content: existing, duplicate: true });
+        }
+      } catch (lookupErr) {
+        console.error("[unifiedContent.create] duplicate lookup failed:", lookupErr);
+      }
+    }
     console.error("[POST_SERVER] create failed:", err);
     console.error("[unifiedContent.create]", err);
     res.status(500).json({ message: "Failed to create content" });
