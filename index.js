@@ -32,7 +32,8 @@ const { Server } = require("socket.io");
 const { sendCallRingingPush } = require("./services/kokohor/pushService");
 // Preserves the original (userId, data, ttlMs) call signature used at every
 // existing call site below — pushService's ttl parameter is in seconds.
-const sendCallPush = (userId, data, ttlMs = 40000) => sendCallRingingPush(userId, data, Math.round(ttlMs / 1000));
+const sendCallPush = (userId, data, ttlMs = 40000) =>
+  sendCallRingingPush(userId, data, Math.round(ttlMs / 1000));
 
 const RequestingMessage = require("./models/padiman_utility_models/RequestingMessage");
 const authRoutes = require("./routes/kokohor/auth");
@@ -52,6 +53,9 @@ const { uploadToBackblaze } = require("./utils/uploadToBackblaze");
 const familyMembers = require("./routes/kokohor/familyMembers");
 const aiAnalysisRoutes = require("./routes/kokohor/aiAnalysis");
 const SafetyNet = require("./routes/kokohor/safetyNet");
+const notes = require("./routes/kokohor/notes");
+const SafetyNetModel = require("./models/kokohor/SafetyNet");
+const PrivateNoteModel = require("./models/kokohor/PrivateNotes");
 const adminRoutes = require("./routes/kokohor/adminRoutes");
 const dashboardRouter = require("./routes/kokohor/dashboardRoutes");
 const adminUserRoutes = require("./routes/kokohor/adminUserRoutes");
@@ -88,7 +92,10 @@ const Request = require("./models/padiman_route_models/Request");
 const STATUS_COPY = require("./constants/pr/statusCopy");
 const pru_home = require("./routes/padiman_utility/pru.home.routes");
 const { sendPushNotificationToUser } = require("./utils/notifyUser");
-const { protect, checkStatus } = require("./middlewares/kokohor/authMiddleware");
+const {
+  protect,
+  checkStatus,
+} = require("./middlewares/kokohor/authMiddleware");
 const cooperative_auth = require("./routes/cooperative/authRoutes");
 const cooperative_admin = require("./routes/cooperative/adminRoutes");
 const cooperative_dividends = require("./routes/cooperative/dividendRoutes");
@@ -105,8 +112,12 @@ const unifiedContentRoutes = require("./routes/kokohor/unifiedContent.routes");
 const statusRoutes = require("./routes/kokohor/status.routes");
 const gamificationRoutes = require("./routes/kokohor/gamification.routes");
 const { registerFeedSocketHandlers } = require("./sockets/kokohor/feedSocket");
-const { registerGroupCallNamespace } = require("./sockets/kokohor/groupCallSocket");
-const { registerMessageSocketHandlers } = require("./sockets/kokohor/messageSocket");
+const {
+  registerGroupCallNamespace,
+} = require("./sockets/kokohor/groupCallSocket");
+const {
+  registerMessageSocketHandlers,
+} = require("./sockets/kokohor/messageSocket");
 const { startSafetyNetCron } = require("./cron/kokohor/safetyNetCrons");
 const { startBotCrons } = require("./cron/kokohor/botCrons");
 const { guardCallSocket } = require("./utils/kokohor/callGate");
@@ -128,7 +139,11 @@ const io = new Server(server, {
 
 // Socket auth (JWT in the handshake) for the main namespace and the group
 // call namespace — see middlewares/kokohor/socketAuth.js.
-const { socketAuthMiddleware, authUserId, SOCKET_AUTH_MODE } = require("./middlewares/kokohor/socketAuth");
+const {
+  socketAuthMiddleware,
+  authUserId,
+  SOCKET_AUTH_MODE,
+} = require("./middlewares/kokohor/socketAuth");
 io.use(socketAuthMiddleware);
 io.of("/kokohor-group-calls").use(socketAuthMiddleware);
 
@@ -188,6 +203,7 @@ app.use("/api/v1/donations", donationsRoutes);
 app.use("/api/v1/family-content", contentRoutes);
 app.use("/api/v1/family-members", familyMembers);
 app.use("/api/v1/safety-net", SafetyNet);
+app.use("/api/v1/notes", notes);
 app.use("/api/v1/admin", adminRoutes);
 app.use("/api/v1/dashboard", dashboardRouter);
 app.use("/api/v1/admin-user", adminUserRoutes);
@@ -216,11 +232,11 @@ app.use(
   (req, res, next) => {
     console.log(
       `📡 [Incoming Request] ${req.method} /api/v1/padiman_route/types/requests`,
-      req.body
+      req.body,
     );
     next();
   },
-  pr_requests
+  pr_requests,
 );
 
 app.use("/api/v1/pru/auth/", pru_auth);
@@ -284,7 +300,7 @@ const sendNotification = async (userId, payload) => {
 const sendChatNotification = async (
   negotiationId,
   populatedMessage,
-  senderId
+  senderId,
 ) => {
   try {
     const negotiationDoc = await Negotiation.findById(negotiationId)
@@ -348,7 +364,7 @@ const sendPriceAgreedNotification = async (negotiationId, price) => {
       await sendNotification(receiverId, {
         title: "Price Agreed! 🎉",
         body: `The price of ₦${Number(
-          price
+          price,
         ).toLocaleString()} has been accepted.`,
         type: "NEGOTIATION",
         router: "/(features)/chat",
@@ -409,7 +425,9 @@ const createCallMessage = async ({
       receiverId,
       messageUuid,
       messageType: "call",
-      callStatus: ["missed", "ended", "rejected"].includes(status) ? status : "ended",
+      callStatus: ["missed", "ended", "rejected"].includes(status)
+        ? status
+        : "ended",
       callType: isVideo ? "video" : "audio",
       duration,
       timestamp: new Date(),
@@ -482,7 +500,9 @@ const userStillInCall = async (roomId, userId, exceptSocketId) => {
   if (!userId) return false;
   const members = await io.in(callRoom(roomId)).fetchSockets();
   return members.some(
-    (m) => m.id !== exceptSocketId && String(m.data?.callUserId || "") === String(userId)
+    (m) =>
+      m.id !== exceptSocketId &&
+      String(m.data?.callUserId || "") === String(userId),
   );
 };
 
@@ -509,7 +529,7 @@ const finalizeCall = async (roomId, statusOverride) => {
   const isAnswered = callInfo.answered || Boolean(callInfo.answerTime);
   const duration = isAnswered
     ? Math.floor(
-        (Date.now() - (callInfo.answerTime || callInfo.startTime)) / 1000
+        (Date.now() - (callInfo.answerTime || callInfo.startTime)) / 1000,
       )
     : 0;
   const status = statusOverride || (isAnswered ? "ended" : "missed");
@@ -531,12 +551,12 @@ const finalizeCall = async (roomId, statusOverride) => {
       busy.add(c.receiverId);
     }
     const free = [callInfo.callerId, callInfo.receiverId].filter(
-      (id) => id && id !== "room-participant" && !busy.has(id)
+      (id) => id && id !== "room-participant" && !busy.has(id),
     );
     if (free.length) {
       await User.updateMany(
         { _id: { $in: free } },
-        { $set: { isOncall: false } }
+        { $set: { isOncall: false } },
       );
     }
   } catch (err) {
@@ -556,7 +576,7 @@ const emitCallEnded = (roomId, info, { exceptSocketId, reason } = {}) => {
 
 const endCallOnServer = async (
   roomId,
-  { exceptSocketId, reason, statusOverride } = {}
+  { exceptSocketId, reason, statusOverride } = {},
 ) => {
   const info = activeCalls.get(roomId);
   if (!info) return; // idempotent
@@ -580,6 +600,14 @@ const endCallOnServer = async (
   });
 
   await done;
+};
+
+const purgeExpiredTrash = async () => {
+  const now = new Date();
+  await Promise.all([
+    SafetyNetModel.deleteMany({ purgeAfter: { $ne: null, $lte: now } }),
+    PrivateNoteModel.deleteMany({ purgeAfter: { $ne: null, $lte: now } }),
+  ]);
 };
 
 io.on("connection", (socket) => {
@@ -614,13 +642,13 @@ io.on("connection", (socket) => {
   socket.on("join-pr-chat", async ({ negotiationId, userPayload }) => {
     console.log(
       `📥 [join-pr-chat] Socket ${socket.id} requesting to join negotiation:`,
-      negotiationId
+      negotiationId,
     );
     console.log(`👤 [join-pr-chat] User payload received:`, userPayload);
 
     if (!negotiationId || !mongoose.Types.ObjectId.isValid(negotiationId)) {
       console.error(
-        `❌ [join-pr-chat] Invalid Negotiation ID provided: ${negotiationId}`
+        `❌ [join-pr-chat] Invalid Negotiation ID provided: ${negotiationId}`,
       );
       return socket.emit("error", { message: "Invalid negotiation ID format" });
     }
@@ -635,7 +663,7 @@ io.on("connection", (socket) => {
     if (!rooms.has(negotiationId)) {
       rooms.set(negotiationId, { users: new Map(), messages: [] });
       console.log(
-        `🏠 [join-pr-chat] Created new room structure in memory for: ${negotiationId}`
+        `🏠 [join-pr-chat] Created new room structure in memory for: ${negotiationId}`,
       );
     }
 
@@ -644,7 +672,7 @@ io.on("connection", (socket) => {
 
     try {
       console.log(
-        `⏳ [join-pr-chat] Fetching messages for negotiation: ${negotiationId}...`
+        `⏳ [join-pr-chat] Fetching messages for negotiation: ${negotiationId}...`,
       );
       const allMessages = await NegotiationMessage.find({
         negotiation: negotiationId,
@@ -653,7 +681,7 @@ io.on("connection", (socket) => {
         .populate("sender", "name fullName email profileImage");
 
       console.log(
-        `✅ [join-pr-chat] Retrieved ${allMessages.length} messages from DB.`
+        `✅ [join-pr-chat] Retrieved ${allMessages.length} messages from DB.`,
       );
 
       const formattedMessages = allMessages.map((msg) => ({
@@ -677,12 +705,12 @@ io.on("connection", (socket) => {
         messages: formattedMessages,
       });
       console.log(
-        `✅ [join-pr-chat] Emitted 'room-joined' to socket ${socket.id} with history.`
+        `✅ [join-pr-chat] Emitted 'room-joined' to socket ${socket.id} with history.`,
       );
 
       socket.to(negotiationId).emit("user-joined", { userPayload });
       console.log(
-        `✅ [join-pr-chat] Broadcasted 'user-joined' to room ${negotiationId}.`
+        `✅ [join-pr-chat] Broadcasted 'user-joined' to room ${negotiationId}.`,
       );
     } catch (error) {
       console.error("❌ [join-pr-chat] Error joining chat:", error);
@@ -692,10 +720,10 @@ io.on("connection", (socket) => {
 
   socket.on("pr-chat-message", async (payload) => {
     console.log(
-      `📥 [pr-chat-message] Received message payload from sender: ${payload.senderId}`
+      `📥 [pr-chat-message] Received message payload from sender: ${payload.senderId}`,
     );
     console.log(
-      `📄 [pr-chat-message] Payload text: "${payload.text}", priceSet: ${payload.isPriceSet}, price: ${payload.price}`
+      `📄 [pr-chat-message] Payload text: "${payload.text}", priceSet: ${payload.isPriceSet}, price: ${payload.price}`,
     );
 
     try {
@@ -714,10 +742,10 @@ io.on("connection", (socket) => {
       let finalMessageText = text ? text.trim() : "";
       if (!finalMessageText && isPriceSet && Number(price) > 0) {
         finalMessageText = `A counter offer of ₦${Number(
-          price
+          price,
         ).toLocaleString()} was made.`;
         console.log(
-          `📝 [pr-chat-message] Auto-generated price offer text: ${finalMessageText}`
+          `📝 [pr-chat-message] Auto-generated price offer text: ${finalMessageText}`,
         );
       }
       if (!finalMessageText) {
@@ -725,7 +753,7 @@ io.on("connection", (socket) => {
       }
 
       console.log(
-        `⏳ [pr-chat-message] Saving new message to DB for negotiation: ${cleanNegotiationId}...`
+        `⏳ [pr-chat-message] Saving new message to DB for negotiation: ${cleanNegotiationId}...`,
       );
       const newMessage = await NegotiationMessage.create({
         negotiation: cleanNegotiationId,
@@ -740,11 +768,11 @@ io.on("connection", (socket) => {
 
       const populatedMessage = await newMessage.populate(
         "sender",
-        "name fullName email profileImage"
+        "name fullName email profileImage",
       );
 
       console.log(
-        `✅ [pr-chat-message] Message saved with ID: ${populatedMessage._id.toString()}`
+        `✅ [pr-chat-message] Message saved with ID: ${populatedMessage._id.toString()}`,
       );
 
       const messageToSend = {
@@ -765,14 +793,14 @@ io.on("connection", (socket) => {
 
       io.to(cleanNegotiationId).emit("pr-chat-message", messageToSend);
       console.log(
-        `✅ [pr-chat-message] Emitted 'pr-chat-message' to room ${cleanNegotiationId}`
+        `✅ [pr-chat-message] Emitted 'pr-chat-message' to room ${cleanNegotiationId}`,
       );
 
       console.log(`⏳ [pr-chat-message] Triggering push notification...`);
       await sendChatNotification(
         cleanNegotiationId,
         populatedMessage,
-        senderId
+        senderId,
       );
     } catch (error) {
       console.error("❌ [pr-chat-message] Error sending message:", error);
@@ -782,7 +810,7 @@ io.on("connection", (socket) => {
 
   socket.on("pr-agree-price", async ({ messageId, negotiationId, price }) => {
     console.log(
-      `📥 [pr-agree-price] Received price agreement for negotiation: ${negotiationId} | Price: ₦${price}`
+      `📥 [pr-agree-price] Received price agreement for negotiation: ${negotiationId} | Price: ₦${price}`,
     );
     try {
       const cleanNegotiationId = getCleanId(negotiationId);
@@ -791,7 +819,7 @@ io.on("connection", (socket) => {
       const updatedNegotiation = await Negotiation.findByIdAndUpdate(
         cleanNegotiationId,
         { isPriceSet: true, price: price },
-        { new: true }
+        { new: true },
       );
 
       io.to(cleanNegotiationId).emit("price-agreed", {
@@ -802,11 +830,11 @@ io.on("connection", (socket) => {
       });
 
       console.log(
-        `✅ [pr-agree-price] Price Agreed and broadcasted | Room: ${cleanNegotiationId} | Price: ₦${price}`
+        `✅ [pr-agree-price] Price Agreed and broadcasted | Room: ${cleanNegotiationId} | Price: ₦${price}`,
       );
 
       console.log(
-        `⏳ [pr-agree-price] Triggering push notification for price agreement...`
+        `⏳ [pr-agree-price] Triggering push notification for price agreement...`,
       );
       await sendPriceAgreedNotification(cleanNegotiationId, price);
     } catch (error) {
@@ -818,7 +846,7 @@ io.on("connection", (socket) => {
   socket.on("pr-update-request-progress", async (payload) => {
     console.log(
       `📥 [pr-update-request-progress] Received status update payload:`,
-      payload
+      payload,
     );
     try {
       const { requestId, negotiationId, status, currentLocation, senderId } =
@@ -826,18 +854,18 @@ io.on("connection", (socket) => {
 
       if (!requestId || !mongoose.Types.ObjectId.isValid(requestId)) {
         console.error(
-          `❌ [pr-update-request-progress] Valid requestId is missing or invalid: ${requestId}`
+          `❌ [pr-update-request-progress] Valid requestId is missing or invalid: ${requestId}`,
         );
         return socket.emit("error", { message: "Valid requestId is required" });
       }
 
       console.log(
-        `⏳ [pr-update-request-progress] Finding request by ID: ${requestId}...`
+        `⏳ [pr-update-request-progress] Finding request by ID: ${requestId}...`,
       );
       const requestItem = await Request.findById(requestId);
       if (!requestItem) {
         console.error(
-          `❌ [pr-update-request-progress] Request not found for ID: ${requestId}`
+          `❌ [pr-update-request-progress] Request not found for ID: ${requestId}`,
         );
         return socket.emit("error", { message: "Request not found" });
       }
@@ -852,7 +880,7 @@ io.on("connection", (socket) => {
       console.log(
         `✅ [pr-update-request-progress] Updated parent request status to: ${
           status || "unchanged"
-        }, location: ${currentLocation || "unchanged"}`
+        }, location: ${currentLocation || "unchanged"}`,
       );
 
       const queryIdentifiers = [
@@ -870,7 +898,7 @@ io.on("connection", (socket) => {
       if (Object.keys(updateFields).length > 0) {
         console.log(
           `⏳ [pr-update-request-progress] Syncing linked requests with identifiers:`,
-          queryIdentifiers
+          queryIdentifiers,
         );
         const updateResult = await Request.updateMany(
           {
@@ -880,10 +908,10 @@ io.on("connection", (socket) => {
               { assignedTo: { $in: queryIdentifiers } },
             ],
           },
-          { $set: updateFields }
+          { $set: updateFields },
         );
         console.log(
-          `✅ [pr-update-request-progress] Synced ${updateResult.modifiedCount} linked request(s).`
+          `✅ [pr-update-request-progress] Synced ${updateResult.modifiedCount} linked request(s).`,
         );
       }
 
@@ -907,7 +935,7 @@ io.on("connection", (socket) => {
         mongoose.Types.ObjectId.isValid(cleanNegotiationId)
       ) {
         console.log(
-          `⏳ [pr-update-request-progress] Creating inline status message in negotiation chat...`
+          `⏳ [pr-update-request-progress] Creating inline status message in negotiation chat...`,
         );
         const newMessage = await NegotiationMessage.create({
           negotiation: cleanNegotiationId,
@@ -920,7 +948,7 @@ io.on("connection", (socket) => {
 
         const populatedMessage = await newMessage.populate(
           "sender",
-          "name fullName email profileImage"
+          "name fullName email profileImage",
         );
 
         messageToSend = {
@@ -938,12 +966,12 @@ io.on("connection", (socket) => {
 
         io.to(cleanNegotiationId).emit("pr-chat-message", messageToSend);
         console.log(
-          `✅ [pr-update-request-progress] Emitted status as inline chat message to room ${cleanNegotiationId}`
+          `✅ [pr-update-request-progress] Emitted status as inline chat message to room ${cleanNegotiationId}`,
         );
       } else {
         console.log(
           `⚠️ [pr-update-request-progress] Skipped creating chat message — no systemText or invalid/missing negotiationId.`,
-          { systemText, cleanNegotiationId }
+          { systemText, cleanNegotiationId },
         );
       }
 
@@ -954,12 +982,12 @@ io.on("connection", (socket) => {
         message: messageToSend,
       });
       console.log(
-        `✅ [pr-update-request-progress] Emitted 'request-progress-updated' event.`
+        `✅ [pr-update-request-progress] Emitted 'request-progress-updated' event.`,
       );
 
       if (statusActuallyProvided) {
         console.log(
-          `⏳ [pr-update-request-progress] Status provided. Checking STATUS_COPY for push notification...`
+          `⏳ [pr-update-request-progress] Status provided. Checking STATUS_COPY for push notification...`,
         );
         const copy = STATUS_COPY[requestItem.status];
         if (copy) {
@@ -976,25 +1004,25 @@ io.on("connection", (socket) => {
           })
             .then(() => {
               console.log(
-                `✅ [pr-update-request-progress] Push notification sent for status change.`
+                `✅ [pr-update-request-progress] Push notification sent for status change.`,
               );
             })
             .catch((err) =>
               console.error(
                 "⚠️ [pr-update-request-progress] sendNotification (socket progress update) failed:",
-                err
-              )
+                err,
+              ),
             );
         } else {
           console.log(
-            `⚠️ [pr-update-request-progress] No STATUS_COPY found for status: ${requestItem.status}`
+            `⚠️ [pr-update-request-progress] No STATUS_COPY found for status: ${requestItem.status}`,
           );
         }
       }
     } catch (error) {
       console.error(
         "❌ [pr-update-request-progress] Error updating request progress via socket:",
-        error
+        error,
       );
       socket.emit("error", { message: "Failed to update request progress" });
     }
@@ -1003,13 +1031,13 @@ io.on("connection", (socket) => {
   socket.on("u-join-request-chat", async ({ requestId, userPayload }) => {
     console.log(
       `📥 [u-join-request-chat] Socket ${socket.id} requesting to join Requesting chat:`,
-      requestId
+      requestId,
     );
     console.log(`👤 [u-join-request-chat] User payload received:`, userPayload);
 
     if (!requestId || !mongoose.Types.ObjectId.isValid(requestId)) {
       console.error(
-        `❌ [u-join-request-chat] Invalid Request ID provided: ${requestId}`
+        `❌ [u-join-request-chat] Invalid Request ID provided: ${requestId}`,
       );
       return socket.emit("error", { message: "Invalid request ID format" });
     }
@@ -1023,25 +1051,25 @@ io.on("connection", (socket) => {
 
     socket.join(requestId);
     console.log(
-      `🔌 [u-join-request-chat] Socket ${socket.id} joined room: ${requestId}`
+      `🔌 [u-join-request-chat] Socket ${socket.id} joined room: ${requestId}`,
     );
 
     if (!rooms.has(requestId)) {
       rooms.set(requestId, { users: new Map(), messages: [] });
       console.log(
-        `🏠 [u-join-request-chat] Created new room structure in memory for: ${requestId}`
+        `🏠 [u-join-request-chat] Created new room structure in memory for: ${requestId}`,
       );
     }
 
     const room = rooms.get(requestId);
     room.users.set(socket.id, userPayload);
     console.log(
-      `👥 [u-join-request-chat] Added user to room map. Current room user count: ${room.users.size}`
+      `👥 [u-join-request-chat] Added user to room map. Current room user count: ${room.users.size}`,
     );
 
     try {
       console.log(
-        `⏳ [u-join-request-chat] Marking unread messages as read for user ${userId} in request: ${requestId}...`
+        `⏳ [u-join-request-chat] Marking unread messages as read for user ${userId} in request: ${requestId}...`,
       );
 
       await RequestingMessage.updateMany(
@@ -1053,11 +1081,11 @@ io.on("connection", (socket) => {
         {
           $set: { isRead: true },
           $addToSet: { readBy: userId },
-        }
+        },
       );
 
       console.log(
-        `⏳ [u-join-request-chat] Fetching messages for Request: ${requestId}...`
+        `⏳ [u-join-request-chat] Fetching messages for Request: ${requestId}...`,
       );
       const allMessages = await RequestingMessage.find({
         request: requestId,
@@ -1066,7 +1094,7 @@ io.on("connection", (socket) => {
         .populate("sender", "name fullName email profileImage");
 
       console.log(
-        `✅ [u-join-request-chat] Retrieved ${allMessages.length} messages from DB.`
+        `✅ [u-join-request-chat] Retrieved ${allMessages.length} messages from DB.`,
       );
 
       const formattedMessages = allMessages.map((msg) => ({
@@ -1085,7 +1113,7 @@ io.on("connection", (socket) => {
         time: formatMessageTime(msg.createdAt),
       }));
       console.log(
-        `📋 [u-join-request-chat] Formatted ${formattedMessages.length} messages for client delivery.`
+        `📋 [u-join-request-chat] Formatted ${formattedMessages.length} messages for client delivery.`,
       );
 
       socket.emit("u-room-joined", {
@@ -1093,12 +1121,12 @@ io.on("connection", (socket) => {
         messages: formattedMessages,
       });
       console.log(
-        `✅ [u-join-request-chat] Emitted 'u-room-joined' to socket ${socket.id} with history.`
+        `✅ [u-join-request-chat] Emitted 'u-room-joined' to socket ${socket.id} with history.`,
       );
 
       socket.to(requestId).emit("u-user-joined", { userPayload });
       console.log(
-        `✅ [u-join-request-chat] Broadcasted 'u-user-joined' to room ${requestId}.`
+        `✅ [u-join-request-chat] Broadcasted 'u-user-joined' to room ${requestId}.`,
       );
     } catch (error) {
       console.error("❌ [u-join-request-chat] Error joining chat:", error);
@@ -1108,10 +1136,10 @@ io.on("connection", (socket) => {
 
   socket.on("u-request-chat-message", async (payload) => {
     console.log(
-      `📥 [u-request-chat-message] Received message payload from sender: ${payload.senderId}`
+      `📥 [u-request-chat-message] Received message payload from sender: ${payload.senderId}`,
     );
     console.log(
-      `📄 [u-request-chat-message] Payload text: "${payload.text}", priceSet: ${payload.isPriceSet}, price: ${payload.price}`
+      `📄 [u-request-chat-message] Payload text: "${payload.text}", priceSet: ${payload.isPriceSet}, price: ${payload.price}`,
     );
 
     try {
@@ -1127,27 +1155,27 @@ io.on("connection", (socket) => {
 
       const cleanRequestId = getCleanId(requestId);
       console.log(
-        `🧹 [u-request-chat-message] Cleaned Request ID: ${cleanRequestId}`
+        `🧹 [u-request-chat-message] Cleaned Request ID: ${cleanRequestId}`,
       );
 
       let finalMessageText = text ? text.trim() : "";
       if (!finalMessageText && isPriceSet && Number(price) > 0) {
         finalMessageText = `A utility offer of ₦${Number(
-          price
+          price,
         ).toLocaleString()} was made.`;
         console.log(
-          `📝 [u-request-chat-message] Auto-generated price offer text: ${finalMessageText}`
+          `📝 [u-request-chat-message] Auto-generated price offer text: ${finalMessageText}`,
         );
       }
       if (!finalMessageText) {
         finalMessageText = "Utility offer details attached.";
         console.log(
-          `📝 [u-request-chat-message] Defaulted message text to: ${finalMessageText}`
+          `📝 [u-request-chat-message] Defaulted message text to: ${finalMessageText}`,
         );
       }
 
       console.log(
-        `⏳ [u-request-chat-message] Saving new message to DB for request: ${cleanRequestId}...`
+        `⏳ [u-request-chat-message] Saving new message to DB for request: ${cleanRequestId}...`,
       );
       const newMessage = await RequestingMessage.create({
         request: cleanRequestId,
@@ -1162,11 +1190,11 @@ io.on("connection", (socket) => {
 
       const populatedMessage = await newMessage.populate(
         "sender",
-        "name fullName email profileImage"
+        "name fullName email profileImage",
       );
 
       console.log(
-        `✅ [u-request-chat-message] Message saved with ID: ${populatedMessage._id.toString()}`
+        `✅ [u-request-chat-message] Message saved with ID: ${populatedMessage._id.toString()}`,
       );
 
       const messageToSend = {
@@ -1185,17 +1213,17 @@ io.on("connection", (socket) => {
         clientId,
       };
       console.log(
-        `📋 [u-request-chat-message] Prepared message object for broadcast.`
+        `📋 [u-request-chat-message] Prepared message object for broadcast.`,
       );
 
       io.to(cleanRequestId).emit("u-chat-message", messageToSend);
       console.log(
-        `✅ [u-request-chat-message] Emitted 'u-chat-message' to room ${cleanRequestId}`
+        `✅ [u-request-chat-message] Emitted 'u-chat-message' to room ${cleanRequestId}`,
       );
     } catch (error) {
       console.error(
         "❌ [u-request-chat-message] Error sending message:",
-        error
+        error,
       );
       socket.emit("error", { message: "Failed to send message" });
     }
@@ -1205,26 +1233,26 @@ io.on("connection", (socket) => {
     "u-request-agree-price",
     async ({ messageId, requestId, price }) => {
       console.log(
-        `📥 [u-request-agree-price] Received price agreement for request: ${requestId} | Price: ₦${price}`
+        `📥 [u-request-agree-price] Received price agreement for request: ${requestId} | Price: ₦${price}`,
       );
       try {
         const cleanRequestId = getCleanId(requestId);
         console.log(
-          `🧹 [u-request-agree-price] Cleaned Request ID: ${cleanRequestId}`
+          `🧹 [u-request-agree-price] Cleaned Request ID: ${cleanRequestId}`,
         );
 
         console.log(
-          `⏳ [u-request-agree-price] Updating Requesting DB record...`
+          `⏳ [u-request-agree-price] Updating Requesting DB record...`,
         );
         const updatedRequest = await mongoose
           .model("Requesting")
           .findByIdAndUpdate(
             cleanRequestId,
             { isPriceSet: true, price: price, isAgreed: true },
-            { new: true }
+            { new: true },
           );
         console.log(
-          `✅ [u-request-agree-price] Database record successfully updated for request: ${cleanRequestId}`
+          `✅ [u-request-agree-price] Database record successfully updated for request: ${cleanRequestId}`,
         );
 
         io.to(cleanRequestId).emit("u-price-agreed", {
@@ -1235,40 +1263,40 @@ io.on("connection", (socket) => {
         });
 
         console.log(
-          `✅ [u-request-agree-price] Price Agreed and broadcasted | Room: ${cleanRequestId} | Price: ₦${price}`
+          `✅ [u-request-agree-price] Price Agreed and broadcasted | Room: ${cleanRequestId} | Price: ₦${price}`,
         );
       } catch (error) {
         console.error(
           "❌ [u-request-agree-price] Error agreeing to price:",
-          error
+          error,
         );
         socket.emit("error", { message: "Failed to agree to utility price" });
       }
-    }
+    },
   );
 
   socket.on("u-update-request-progress", async (payload) => {
     console.log(
       `📥 [u-update-request-progress] Received status update payload:`,
-      payload
+      payload,
     );
     try {
       const { requestId, status, currentLocation, senderId } = payload;
 
       const cleanRequestId = getCleanId(requestId);
       console.log(
-        `🧹 [u-update-request-progress] Cleaned Request ID: ${cleanRequestId}`
+        `🧹 [u-update-request-progress] Cleaned Request ID: ${cleanRequestId}`,
       );
 
       if (!cleanRequestId || !mongoose.Types.ObjectId.isValid(cleanRequestId)) {
         console.error(
-          `❌ [u-update-request-progress] Valid requestId is missing or invalid: ${requestId}`
+          `❌ [u-update-request-progress] Valid requestId is missing or invalid: ${requestId}`,
         );
         return socket.emit("error", { message: "Valid requestId is required" });
       }
 
       console.log(
-        `⏳ [u-update-request-progress] Finding Requesting by ID: ${cleanRequestId}...`
+        `⏳ [u-update-request-progress] Finding Requesting by ID: ${cleanRequestId}...`,
       );
 
       const RequestingModel = mongoose.model("Requesting");
@@ -1276,12 +1304,12 @@ io.on("connection", (socket) => {
 
       if (!requestItem) {
         console.error(
-          `❌ [u-update-request-progress] Requesting item not found for ID: ${cleanRequestId}`
+          `❌ [u-update-request-progress] Requesting item not found for ID: ${cleanRequestId}`,
         );
         return socket.emit("error", { message: "Requesting item not found" });
       }
       console.log(
-        `✅ [u-update-request-progress] Found request item in database.`
+        `✅ [u-update-request-progress] Found request item in database.`,
       );
 
       const statusActuallyProvided = Boolean(status);
@@ -1294,7 +1322,7 @@ io.on("connection", (socket) => {
       console.log(
         `✅ [u-update-request-progress] Updated Requesting status to: ${
           status || "unchanged"
-        }, location: ${currentLocation || "unchanged"}`
+        }, location: ${currentLocation || "unchanged"}`,
       );
 
       let systemText = null;
@@ -1309,14 +1337,14 @@ io.on("connection", (socket) => {
       console.log(
         `📝 [u-update-request-progress] Generated system text for chat message: ${
           systemText || "None"
-        }`
+        }`,
       );
 
       let messageToSend = null;
 
       if (systemText) {
         console.log(
-          `⏳ [u-update-request-progress] Creating inline status message in requesting chat...`
+          `⏳ [u-update-request-progress] Creating inline status message in requesting chat...`,
         );
         const newMessage = await RequestingMessage.create({
           request: cleanRequestId,
@@ -1329,10 +1357,10 @@ io.on("connection", (socket) => {
 
         const populatedMessage = await newMessage.populate(
           "sender",
-          "name fullName email profileImage"
+          "name fullName email profileImage",
         );
         console.log(
-          `✅ [u-update-request-progress] Inline status message created and populated with ID: ${populatedMessage._id}`
+          `✅ [u-update-request-progress] Inline status message created and populated with ID: ${populatedMessage._id}`,
         );
 
         messageToSend = {
@@ -1350,7 +1378,7 @@ io.on("connection", (socket) => {
 
         io.to(cleanRequestId).emit("u-chat-message", messageToSend);
         console.log(
-          `✅ [u-update-request-progress] Emitted status as inline chat message to room ${cleanRequestId}`
+          `✅ [u-update-request-progress] Emitted status as inline chat message to room ${cleanRequestId}`,
         );
       }
 
@@ -1361,12 +1389,12 @@ io.on("connection", (socket) => {
         message: messageToSend,
       });
       console.log(
-        `✅ [u-update-request-progress] Emitted 'request-progress-updated' event.`
+        `✅ [u-update-request-progress] Emitted 'request-progress-updated' event.`,
       );
     } catch (error) {
       console.error(
         "❌ [u-update-request-progress] Error updating request progress via socket:",
-        error
+        error,
       );
       socket.emit("error", {
         message: "Failed to update utility request progress",
@@ -1382,7 +1410,9 @@ io.on("connection", (socket) => {
   const relayTarget = (roomId, targetSocketId, label = "signal") => {
     const rid = roomId || socket.roomId;
     if (!rid) {
-      console.warn(`⚠️ [call:${label}] dropped — no room id on socket ${socket.id}`);
+      console.warn(
+        `⚠️ [call:${label}] dropped — no room id on socket ${socket.id}`,
+      );
       return null;
     }
     // A socket that is not in the call room cannot relay. This used to
@@ -1390,7 +1420,7 @@ io.on("connection", (socket) => {
     // trace at all; it is now logged so a stuck call is diagnosable.
     if (!socket.rooms.has(callRoom(rid))) {
       console.warn(
-        `⚠️ [call:${label}] dropped — sender ${socket.id} is not in room ${rid}`
+        `⚠️ [call:${label}] dropped — sender ${socket.id} is not in room ${rid}`,
       );
       return null;
     }
@@ -1398,7 +1428,7 @@ io.on("connection", (socket) => {
       const t = io.sockets.sockets.get(targetSocketId);
       if (!t || !t.rooms.has(callRoom(rid))) {
         console.warn(
-          `⚠️ [call:${label}] dropped — target ${targetSocketId} not in room ${rid}`
+          `⚠️ [call:${label}] dropped — target ${targetSocketId} not in room ${rid}`,
         );
         return null;
       }
@@ -1429,16 +1459,28 @@ io.on("connection", (socket) => {
       socket.emit("call-ended", { roomId, reason: "unauthorized" });
       return;
     }
-    const callerId = isCaller ? authed || data?.callerId?.toString() : data?.callerId?.toString();
-    const receiverId = isCaller ? data?.receiverId?.toString() : authed || data?.receiverId?.toString();
+    const callerId = isCaller
+      ? authed || data?.callerId?.toString()
+      : data?.callerId?.toString();
+    const receiverId = isCaller
+      ? data?.receiverId?.toString()
+      : authed || data?.receiverId?.toString();
     if (roomId && callerId && receiverId && callerId === receiverId) return;
     const callType = data?.callType === "video" ? "video" : "audio";
     if (!roomId) return;
 
     // Block check: either side blocked the other → refuse the call.
-    if (isCaller && callerId && receiverId && (await isBlockedBetween(callerId, receiverId))) {
+    if (
+      isCaller &&
+      callerId &&
+      receiverId &&
+      (await isBlockedBetween(callerId, receiverId))
+    ) {
       socket.emit("call-ended", { roomId, reason: "blocked" });
-      socket.emit("kookohor-call-blocked", { roomId, message: "You can't call this user." });
+      socket.emit("kookohor-call-blocked", {
+        roomId,
+        message: "You can't call this user.",
+      });
       return;
     }
 
@@ -1480,7 +1522,7 @@ io.on("connection", (socket) => {
       // subsequent offer/answer relay.
       if (existing && existing.answered) {
         console.log(
-          `🔁 [call] caller re-joining answered room ${roomId} — keeping existing participants`
+          `🔁 [call] caller re-joining answered room ${roomId} — keeping existing participants`,
         );
       } else {
         clearRingTimer(roomId);
@@ -1538,7 +1580,7 @@ io.on("connection", (socket) => {
           receiverId,
         });
         console.log(
-          `🔗 [call] ${socket.id} joined ${roomId}; ${others.length} peer(s) already present`
+          `🔗 [call] ${socket.id} joined ${roomId}; ${others.length} peer(s) already present`,
         );
       } else {
         console.log(`🔗 [call] ${socket.id} joined ${roomId}; first in room`);
@@ -1597,7 +1639,7 @@ io.on("connection", (socket) => {
       // ringtone playing over the in-app one.
       if (hasLiveSocket(receiverId)) {
         console.log(
-          `🔕 [call] Skipping FCM call push for ${receiverId} — live socket, app rings in-app.`
+          `🔕 [call] Skipping FCM call push for ${receiverId} — live socket, app rings in-app.`,
         );
       } else {
         sendCallPush(receiverId, {
@@ -1622,10 +1664,10 @@ io.on("connection", (socket) => {
           const c = activeCalls.get(roomId);
           if (c && c.callKey === call.callKey && !c.answered) {
             endCallOnServer(roomId, { reason: "no-answer" }).catch((e) =>
-              console.error("❌ [ring-timeout]", e)
+              console.error("❌ [ring-timeout]", e),
             );
           }
-        }, RING_TIMEOUT_MS)
+        }, RING_TIMEOUT_MS),
       );
     } catch (err) {
       console.error("❌ [kookohor-join-room] error:", err);
@@ -1641,7 +1683,8 @@ io.on("connection", (socket) => {
     const info = roomId ? activeCalls.get(roomId) : null;
     if (!info) return reply({ ok: false, reason: "ended" });
     const me = socket.data?.kokohorUserId || socket.userId;
-    if (!me && SOCKET_AUTH_MODE === "enforce") return reply({ ok: false, reason: "unauthorized" });
+    if (!me && SOCKET_AUTH_MODE === "enforce")
+      return reply({ ok: false, reason: "unauthorized" });
     if (me && me !== String(info.callerId) && me !== String(info.receiverId)) {
       return reply({ ok: false, reason: "unauthorized" });
     }
@@ -1650,7 +1693,9 @@ io.on("connection", (socket) => {
     socket.join(callRoom(roomId));
     socket.roomId = roomId;
     socket.data.callUserId = me || socket.data.callUserId;
-    socket.to(callRoom(roomId)).emit("kookohor-peer-rejoined", { roomId, socketId: socket.id });
+    socket
+      .to(callRoom(roomId))
+      .emit("kookohor-peer-rejoined", { roomId, socketId: socket.id });
     reply({ ok: true, answered: !!info.answered, callKey: info.callKey });
   });
 
@@ -1659,7 +1704,8 @@ io.on("connection", (socket) => {
   socket.on("kookohor-call-alive", ({ roomId, callKey } = {}, ack) => {
     if (typeof ack !== "function") return;
     const info = roomId ? activeCalls.get(roomId) : null;
-    const alive = !!info && (!callKey || String(info.callKey) === String(callKey));
+    const alive =
+      !!info && (!callKey || String(info.callKey) === String(callKey));
     ack({ alive, answered: !!info?.answered });
   });
 
@@ -1687,14 +1733,17 @@ io.on("connection", (socket) => {
     ]).emit("call-accepted", { roomId, callKey: info.callKey });
   });
 
-  socket.on("kookohor-offer", async ({ offer, roomId, targetSocketId } = {}) => {
-    if (!(await guardCallSocket(socket, roomId, "offer"))) return;
-    const target = relayTarget(roomId, targetSocketId, "offer");
-    if (target)
-      socket
-        .to(target)
-        .emit("kookohor-offer", { offer, senderSocketId: socket.id });
-  });
+  socket.on(
+    "kookohor-offer",
+    async ({ offer, roomId, targetSocketId } = {}) => {
+      if (!(await guardCallSocket(socket, roomId, "offer"))) return;
+      const target = relayTarget(roomId, targetSocketId, "offer");
+      if (target)
+        socket
+          .to(target)
+          .emit("kookohor-offer", { offer, senderSocketId: socket.id });
+    },
+  );
 
   socket.on("kookohor-answer", ({ answer, roomId, targetSocketId } = {}) => {
     // (SDP is no longer logged — it contains network addresses/fingerprints.)
@@ -1708,7 +1757,7 @@ io.on("connection", (socket) => {
     const activeRoomId = roomId || socket.roomId;
     if (activeRoomId) {
       console.log(
-        `[kookohor-answer] Clearing ring timer for active room: ${activeRoomId}`
+        `[kookohor-answer] Clearing ring timer for active room: ${activeRoomId}`,
       );
       clearRingTimer(activeRoomId);
 
@@ -1717,11 +1766,11 @@ io.on("connection", (socket) => {
         info.answered = true;
         info.answerTime = Date.now();
         console.log(
-          `[kookohor-answer] Call marked as answered for room ${activeRoomId} at timestamp: ${info.answerTime}`
+          `[kookohor-answer] Call marked as answered for room ${activeRoomId} at timestamp: ${info.answerTime}`,
         );
       } else if (!info) {
         console.warn(
-          `[kookohor-answer] Warning: Active call info not found in map for room ${activeRoomId}`
+          `[kookohor-answer] Warning: Active call info not found in map for room ${activeRoomId}`,
         );
       }
     }
@@ -1736,13 +1785,15 @@ io.on("connection", (socket) => {
           candidate,
           senderSocketId: socket.id,
         });
-    }
+    },
   );
 
   socket.on("kookohor-switch-to-video", ({ roomId }) => {
     const targetRoom = roomId || socket.roomId;
     const target =
-      targetRoom && socket.rooms.has(callRoom(targetRoom)) ? callRoom(targetRoom) : null;
+      targetRoom && socket.rooms.has(callRoom(targetRoom))
+        ? callRoom(targetRoom)
+        : null;
     if (target) {
       socket
         .to(target)
@@ -1753,7 +1804,9 @@ io.on("connection", (socket) => {
   socket.on("kookohor-switch-to-audio", ({ roomId }) => {
     const targetRoom = roomId || socket.roomId;
     const target =
-      targetRoom && socket.rooms.has(callRoom(targetRoom)) ? callRoom(targetRoom) : null;
+      targetRoom && socket.rooms.has(callRoom(targetRoom))
+        ? callRoom(targetRoom)
+        : null;
     if (target) {
       socket
         .to(target)
@@ -1871,7 +1924,11 @@ io.on("connection", (socket) => {
       if (mongoose.Types.ObjectId.isValid(userId)) {
         try {
           const logs = await GroupCallLog.find({
-            $or: [{ initiator: userId }, { invited: userId }, { joined: userId }],
+            $or: [
+              { initiator: userId },
+              { invited: userId },
+              { joined: userId },
+            ],
           })
             .sort({ endedAt: -1 })
             .limit(100)
@@ -1886,10 +1943,17 @@ io.on("connection", (socket) => {
             const joined = (log.joined || []).map(String).includes(uid);
             const families = (log.familyIds || []).filter(Boolean);
             const familyName =
-              families.map((f) => f.familyName).filter(Boolean).join(", ") || "Family";
+              families
+                .map((f) => f.familyName)
+                .filter(Boolean)
+                .join(", ") || "Family";
             const callStatus = isInitiator
-              ? log.status === "missed" ? "missed" : "ended"
-              : joined ? "ended" : "missed";
+              ? log.status === "missed"
+                ? "missed"
+                : "ended"
+              : joined
+                ? "ended"
+                : "missed";
             const kind = log.callType === "video" ? "video" : "voice";
             return {
               _id: String(log._id),
@@ -1905,7 +1969,9 @@ io.on("connection", (socket) => {
                   ? `Missed group ${kind} call`
                   : `Group ${kind} call`,
               senderId: initiatorId,
-              senderName: `${log.initiator?.firstName || ""} ${log.initiator?.lastName || ""}`.trim(),
+              senderName: `${log.initiator?.firstName || ""} ${
+                log.initiator?.lastName || ""
+              }`.trim(),
               receiverId: families[0] ? String(families[0]._id) : "",
               receiverName: familyName,
               receiverProfilePicture: "",
@@ -1923,7 +1989,8 @@ io.on("connection", (socket) => {
       }
 
       const allCalls = [...mappedCalls, ...groupCalls].sort(
-        (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+        (a, b) =>
+          new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
       );
 
       socket.emit("calls_list", allCalls);
@@ -1936,7 +2003,7 @@ io.on("connection", (socket) => {
     const userId = authUserId(socket, claimedUserId);
     if (!userId) return;
     console.log(
-      `📥 [get_conversations] Fetching inbox conversations for user: ${userId}`
+      `📥 [get_conversations] Fetching inbox conversations for user: ${userId}`,
     );
     try {
       if (userId) {
@@ -1949,12 +2016,12 @@ io.on("connection", (socket) => {
             $set: { isOnline: true, socketId: socket.id },
           });
           console.log(
-            `🟢 [get_conversations] User ${cleanUserId} marked ONLINE`
+            `🟢 [get_conversations] User ${cleanUserId} marked ONLINE`,
           );
         } catch (onlineErr) {
           console.error(
             "[get_conversations] Failed to set isOnline:",
-            onlineErr
+            onlineErr,
           );
         }
       }
@@ -2067,16 +2134,18 @@ io.on("connection", (socket) => {
         { $sort: { timestamp: -1 } },
       ]);
 
-      console.log(`📂 [get_conversations] ${conversations.length} conversation(s)`);
+      console.log(
+        `📂 [get_conversations] ${conversations.length} conversation(s)`,
+      );
 
       socket.emit("conversations_list", conversations);
       console.log(
-        `✅ [get_conversations] Emitted 'conversations_list' to socket ${socket.id}`
+        `✅ [get_conversations] Emitted 'conversations_list' to socket ${socket.id}`,
       );
     } catch (err) {
       console.error(
         "❌ [get_conversations] Error fetching conversations:",
-        err
+        err,
       );
     }
   });
@@ -2093,7 +2162,9 @@ io.on("connection", (socket) => {
           // An old socket timing out after the phone already reconnected.
         } else if (callInfo.answered) {
           // Answered call: give the phone time to reconnect.
-          io.to(callRoom(roomId)).emit("kookohor-peer-reconnecting", { roomId });
+          io.to(callRoom(roomId)).emit("kookohor-peer-reconnecting", {
+            roomId,
+          });
           clearReconnectTimer(roomId);
           reconnectTimers.set(
             roomId,
@@ -2101,10 +2172,10 @@ io.on("connection", (socket) => {
               reconnectTimers.delete(roomId);
               if (activeCalls.get(roomId) !== callInfo) return;
               if (await userStillInCall(roomId, userId)) return;
-              endCallOnServer(roomId, { reason: "peer-disconnected" }).catch((e) =>
-                console.error("[disconnect] endCall failed:", e)
+              endCallOnServer(roomId, { reason: "peer-disconnected" }).catch(
+                (e) => console.error("[disconnect] endCall failed:", e),
               );
-            }, CALL_RECONNECT_GRACE_MS)
+            }, CALL_RECONNECT_GRACE_MS),
           );
         } else {
           await endCallOnServer(roomId, { reason: "peer-disconnected" });
@@ -2145,6 +2216,11 @@ mongoose
   .then(async () => {
     console.log("🟢 [Server] MongoDB Connected Successfully");
 
+    // Purge any Safety Nets or Private Notes past their 90-day trash retention
+    purgeExpiredTrash().catch((e) =>
+      console.error("[trashPurge] failed:", e.message),
+    );
+
     // Safety Net vault release job (was defined but never started before).
     startSafetyNetCron(io);
 
@@ -2155,7 +2231,7 @@ mongoose
     // A test run whose process died is still marked "running" in the
     // database; clear those so a restart doesn't block new runs forever.
     reconcileStaleRuns().catch((e) =>
-      console.error("[botTestRunner] reconcile on boot failed:", e.message)
+      console.error("[botTestRunner] reconcile on boot failed:", e.message),
     );
 
     // (Removed: a startup dump of every user's email and push token.)

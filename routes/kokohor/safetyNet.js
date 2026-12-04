@@ -1,42 +1,96 @@
 const express = require("express");
 const router = express.Router();
 const SafetyNet = require("../../models/kokohor/SafetyNet");
+const PrivateNote = require("../../models/kokohor/PrivateNotes");
 const Family = require("../../models/kokohor/Family");
 const { protect } = require("../../middlewares/kokohor/authMiddleware");
 const { uploadToBackblaze } = require("../../utils/uploadToBackblaze");
 const multer = require("multer");
 const { postFamilyActivity } = require("../../utils/kokohor/familyActivity");
 
-// Multer setup
+const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
+
 const storage = multer.memoryStorage();
 const upload = multer({
   storage,
-  limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
+  limits: { fileSize: 50 * 1024 * 1024 },
 });
 
-// Helper: owner is now an array
+const parseBoolean = (val, fallback = false) => {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const normalized = val.trim().toLowerCase();
+    if (normalized === "true") return true;
+    if (normalized === "false") return false;
+  }
+  return fallback;
+};
+
+const parseAssignedUsers = (raw, fallback = []) => {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+  return fallback;
+};
+
 const isUserOwner = (family, userId) => {
+  if (!family) return false;
   const owners = Array.isArray(family.owner)
     ? family.owner
     : family.owner
-    ? [family.owner]
-    : [];
+      ? [family.owner]
+      : [];
   return owners.some((o) => {
     const id = o._id ? o._id.toString() : o.toString();
     return id === userId.toString();
   });
 };
 
-/**
- * 🔐 Helper: Check family access (owner array + members)
- */
 const hasFamilyAccess = (family, userId) => {
+  if (!family) return false;
   return (
     isUserOwner(family, userId) ||
     family.members.some((m) => m.toString() === userId.toString())
   );
 };
 
+const syncPrivateNoteFromSafetyNet = async (userId, safetyNet, familyId) => {
+  if (!safetyNet.shareToMe) {
+    return null;
+  }
+
+  return PrivateNote.findOneAndUpdate(
+    { ownerId: userId, sourceSafetyNetId: safetyNet._id },
+    {
+      $set: {
+        ownerId: userId,
+        title: safetyNet.title,
+        body: safetyNet.description,
+        imageUrls: safetyNet.imageUrls || [],
+        audioUrls: safetyNet.audioUrls || [],
+        videoUrls: safetyNet.videoUrls || [],
+        sourceType: "safety_net",
+        sourceSafetyNetId: safetyNet._id,
+        sourceFamilyId: familyId || safetyNet.family,
+        triggerDate: safetyNet.triggerDate,
+        isPrivateOnly: true,
+        deletedAt: null,
+        purgeAfter: null,
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true },
+  );
+};
+
+// ---------------------------------------------------------
+// 1. CREATE SAFETY NET (with optional shareToMe -> PrivateNote)
+// ---------------------------------------------------------
 router.post(
   "/:familyId",
   protect,
@@ -48,8 +102,14 @@ router.post(
   async (req, res) => {
     try {
       const { familyId } = req.params;
-      const { title, description, triggerDate, assignedUsers, isEditable } =
-        req.body;
+      const {
+        title,
+        description,
+        triggerDate,
+        assignedUsers,
+        isEditable,
+        shareToMe,
+      } = req.body;
 
       const family = await Family.findById(familyId);
       if (
@@ -63,19 +123,24 @@ router.post(
       }
 
       const processFiles = async (files, folder) => {
-        if (!files) return [];
+        if (!files || files.length === 0) return [];
         return Promise.all(
           files.map((file) =>
-            uploadToBackblaze(file.buffer, file.originalname, folder)
-          )
+            uploadToBackblaze(file.buffer, file.originalname, folder),
+          ),
         );
       };
 
       const [imageUrls, audioUrls, videoUrls] = await Promise.all([
-        processFiles(req.files["images"], "safety-nets/images"),
-        processFiles(req.files["audios"], "safety-nets/audios"),
-        processFiles(req.files["videos"], "safety-nets/videos"),
+        processFiles(req.files?.["images"], "safety-nets/images"),
+        processFiles(req.files?.["audios"], "safety-nets/audios"),
+        processFiles(req.files?.["videos"], "safety-nets/videos"),
       ]);
+
+      const shareToMeBool = parseBoolean(shareToMe, false);
+      const parsedAssigned = shareToMeBool
+        ? []
+        : parseAssignedUsers(assignedUsers, []);
 
       const safetyNet = await SafetyNet.create({
         family: familyId,
@@ -85,32 +150,51 @@ router.post(
         imageUrls,
         audioUrls,
         videoUrls,
-        assignedUsers: assignedUsers ? JSON.parse(assignedUsers) : [],
+        assignedUsers: parsedAssigned,
         triggerDate,
-        isEditable: isEditable !== undefined ? JSON.parse(isEditable) : true,
+        isEditable: parseBoolean(isEditable, true),
+        shareToMe: shareToMeBool,
       });
 
-      // Family Chat card. A vault is sealed until its trigger date, so at
-      // creation only the creator sees it; assigned members get their own
-      // card when it opens (cron/kokohor/safetyNetCrons.js).
-      postFamilyActivity(req.app.get("io"), {
-        familyId,
-        authorId: req.user._id,
-        sourceType: "safety_net",
-        sourceId: safetyNet._id,
-        title: "Safety Net vault sealed",
-        body: `"${safetyNet.title}" opens on ${new Date(safetyNet.triggerDate).toDateString()}`,
-        toSelf: true,
-        extra: { triggerDate: safetyNet.triggerDate },
-      });
+      let privateNote = null;
+      if (shareToMeBool) {
+        // Strictly private to req.user._id: do NOT emit family feed cards or share with family members
+        privateNote = await syncPrivateNoteFromSafetyNet(
+          req.user._id,
+          safetyNet,
+          familyId,
+        );
+      } else {
+        postFamilyActivity(req.app.get("io"), {
+          familyId,
+          authorId: req.user._id,
+          sourceType: "safety_net",
+          sourceId: safetyNet._id,
+          title: "Safety Net vault sealed",
+          body: `"${safetyNet.title}" opens on ${new Date(
+            safetyNet.triggerDate,
+          ).toDateString()}`,
+          toSelf: true,
+          extra: { triggerDate: safetyNet.triggerDate },
+        });
+      }
 
-      res.status(201).json({ message: "Safety Net created", safetyNet });
+      res.status(201).json({
+        message: shareToMeBool
+          ? "Safety Net saved privately to your Notes"
+          : "Safety Net created",
+        safetyNet,
+        privateNote,
+      });
     } catch (error) {
       res.status(500).json({ message: error.message });
     }
-  }
+  },
 );
 
+// ---------------------------------------------------------
+// 2. EDIT / UPDATE SAFETY NET (Full owner edit allowed)
+// ---------------------------------------------------------
 router.put(
   "/:id",
   protect,
@@ -122,8 +206,9 @@ router.put(
   async (req, res) => {
     try {
       const net = await SafetyNet.findById(req.params.id);
-      if (!net)
+      if (!net) {
         return res.status(404).json({ message: "Safety net not found" });
+      }
 
       const isOwner = net.createdBy.toString() === req.user._id.toString();
       if (!isOwner) {
@@ -132,26 +217,12 @@ router.put(
           .json({ message: "Only the creator can edit this" });
       }
 
-      if (net.isEditable === false) {
-        return res.status(400).json({
-          message:
-            "This vault was set to Non-Editable and can no longer be changed.",
-        });
-      }
-
-      if (new Date(net.triggerDate) <= new Date()) {
-        return res.status(400).json({
-          message:
-            "Cannot edit this vault because its trigger time has passed.",
-        });
-      }
-
       const processFiles = async (files, folder) => {
-        if (!files) return [];
+        if (!files || files.length === 0) return [];
         return Promise.all(
           files.map((file) =>
-            uploadToBackblaze(file.buffer, file.originalname, folder)
-          )
+            uploadToBackblaze(file.buffer, file.originalname, folder),
+          ),
         );
       };
 
@@ -161,56 +232,119 @@ router.put(
         processFiles(req.files?.["videos"], "safety-nets/videos"),
       ]);
 
-      let updateFields = { ...req.body };
-      if (typeof updateFields.assignedUsers === "string") {
-        try {
-          updateFields.assignedUsers = JSON.parse(updateFields.assignedUsers);
-        } catch (e) {}
+      const updateFields = {};
+      if (typeof req.body.title === "string") {
+        updateFields.title = req.body.title.trim();
+      }
+      if (typeof req.body.description === "string") {
+        updateFields.description = req.body.description.trim();
+      }
+      if (req.body.triggerDate) {
+        updateFields.triggerDate = req.body.triggerDate;
+      }
+      if (req.body.status) {
+        updateFields.status = req.body.status;
+      }
+      if (req.body.isEditable !== undefined) {
+        updateFields.isEditable = parseBoolean(
+          req.body.isEditable,
+          net.isEditable,
+        );
       }
 
-      // Append new files if uploaded, or keep existing ones
-      if (newImages.length > 0)
-        updateFields.imageUrls = [...net.imageUrls, ...newImages];
-      if (newAudios.length > 0)
-        updateFields.audioUrls = [...net.audioUrls, ...newAudios];
-      if (newVideos.length > 0)
-        updateFields.videoUrls = [...net.videoUrls, ...newVideos];
+      const nextShareToMe =
+        req.body.shareToMe !== undefined
+          ? parseBoolean(req.body.shareToMe, net.shareToMe)
+          : net.shareToMe;
+      updateFields.shareToMe = nextShareToMe;
+
+      if (nextShareToMe) {
+        updateFields.assignedUsers = [];
+      } else if (req.body.assignedUsers !== undefined) {
+        updateFields.assignedUsers = parseAssignedUsers(
+          req.body.assignedUsers,
+          net.assignedUsers,
+        );
+      }
+
+      // Support replacing or appending media lists cleanly
+      if (typeof req.body.existingImageUrls === "string") {
+        updateFields.imageUrls = [
+          ...parseAssignedUsers(req.body.existingImageUrls, []),
+          ...newImages,
+        ];
+      } else if (newImages.length > 0) {
+        updateFields.imageUrls = [...(net.imageUrls || []), ...newImages];
+      }
+
+      if (typeof req.body.existingAudioUrls === "string") {
+        updateFields.audioUrls = [
+          ...parseAssignedUsers(req.body.existingAudioUrls, []),
+          ...newAudios,
+        ];
+      } else if (newAudios.length > 0) {
+        updateFields.audioUrls = [...(net.audioUrls || []), ...newAudios];
+      }
+
+      if (typeof req.body.existingVideoUrls === "string") {
+        updateFields.videoUrls = [
+          ...parseAssignedUsers(req.body.existingVideoUrls, []),
+          ...newVideos,
+        ];
+      } else if (newVideos.length > 0) {
+        updateFields.videoUrls = [...(net.videoUrls || []), ...newVideos];
+      }
+
+      // If restored from trash while editing, clear trash markers
+      if (net.deletedAt && !parseBoolean(req.body.keepTrashed, false)) {
+        updateFields.deletedAt = null;
+        updateFields.purgeAfter = null;
+      }
 
       const updatedNet = await SafetyNet.findByIdAndUpdate(
         req.params.id,
         { $set: updateFields },
-        { new: true, runValidators: true }
+        { new: true, runValidators: true },
       );
+
+      let privateNote = null;
+      if (updatedNet.shareToMe) {
+        privateNote = await syncPrivateNoteFromSafetyNet(
+          req.user._id,
+          updatedNet,
+          updatedNet.family,
+        );
+      }
 
       res.status(200).json({
         message: "Updated successfully",
         safetyNet: updatedNet,
+        privateNote,
       });
     } catch (error) {
       res.status(500).json({ message: "Update failed", error: error.message });
     }
-  }
+  },
 );
 
 // ---------------------------------------------------------
-// 2️⃣ GET ALL SAFETY NETS FOR A FAMILY (Excludes hidden items)
+// 3. GET ALL SAFETY NETS FOR A FAMILY (Excludes trashed & hidden items)
 // ---------------------------------------------------------
 router.get("/family/:familyId", protect, async (req, res) => {
   const userId = req.user._id;
   const { familyId } = req.params;
   const now = new Date();
 
-  console.log("📂 [GET ALL] Fetching vaults for family:", familyId);
-
   try {
     await SafetyNet.updateMany(
       {
         family: familyId,
+        shareToMe: { $ne: true },
         assignedUsers: userId,
         status: "RELEASED",
         isRead: { $ne: userId },
       },
-      { $addToSet: { isRead: userId } }
+      { $addToSet: { isRead: userId } },
     );
 
     const family = await Family.findById(familyId).select("owner members");
@@ -218,30 +352,52 @@ router.get("/family/:familyId", protect, async (req, res) => {
       return res.status(403).json({ message: "Unauthorized access to family" });
     }
 
-    // Your own vaults, plus released vaults you were assigned to (matches
-    // GET /:id — previously every family member saw every released vault).
     const nets = await SafetyNet.find({
       family: familyId,
+      deletedAt: null,
       hiddenFor: { $ne: userId },
       $or: [
         { createdBy: userId },
-        { triggerDate: { $lte: now }, assignedUsers: userId },
+        {
+          shareToMe: { $ne: true },
+          triggerDate: { $lte: now },
+          assignedUsers: userId,
+        },
       ],
     })
       .populate("createdBy", "firstName lastName email profilePicture")
       .populate("assignedUsers", "firstName lastName email profilePicture")
       .sort({ createdAt: -1 });
 
-    console.log(`✅ [GET ALL SUCCESS] Found ${nets.length} visible vaults.`);
     res.status(200).json(nets);
   } catch (error) {
-    console.error("🔥 [GET ALL ERROR]:", error.message);
+    console.error("[GET ALL SAFETY NETS ERROR]:", error.message);
     res.status(500).json({ message: "Error fetching safety nets" });
   }
 });
 
 // ---------------------------------------------------------
-// 7️⃣ GET SINGLE SAFETY NET BY ID
+// 4. GET TRASHED SAFETY NETS FOR CURRENT USER (90-day retention)
+// ---------------------------------------------------------
+router.get("/trash/me", protect, async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const trashedNets = await SafetyNet.find({
+      createdBy: userId,
+      deletedAt: { $ne: null },
+      $or: [{ purgeAfter: null }, { purgeAfter: { $gt: new Date() } }],
+    })
+      .populate("createdBy", "firstName lastName email profilePicture")
+      .sort({ deletedAt: -1 });
+
+    res.status(200).json(trashedNets);
+  } catch (error) {
+    res.status(500).json({ message: "Error fetching trashed safety nets" });
+  }
+});
+
+// ---------------------------------------------------------
+// 5. GET SINGLE SAFETY NET BY ID (Strict owner guard on shareToMe)
 // ---------------------------------------------------------
 router.get("/:id", protect, async (req, res) => {
   const userId = req.user._id.toString();
@@ -257,8 +413,14 @@ router.get("/:id", protect, async (req, res) => {
     }
 
     const isCreator = net.createdBy._id.toString() === userId;
+
+    // Personal shareToMe safety nets are strictly owner-only
+    if (net.shareToMe && !isCreator) {
+      return res.status(404).json({ message: "Safety net not found" });
+    }
+
     const isAssigned = net.assignedUsers.some(
-      (u) => u._id.toString() === userId
+      (u) => u._id.toString() === userId,
     );
     const isTriggered = new Date(net.triggerDate) <= now;
 
@@ -278,24 +440,99 @@ router.get("/:id", protect, async (req, res) => {
       isLocked: false,
     });
   } catch (error) {
-    console.error("🔥 [GET SINGLE ERROR]:", error.message);
+    console.error("[GET SINGLE SAFETY NET ERROR]:", error.message);
     res.status(500).json({ message: "Error fetching safety net details" });
   }
 });
 
 // ---------------------------------------------------------
-// 4️⃣ DELETE / HIDE SAFETY NET (FOR ME ONLY)
+// 6. RESTORE SAFETY NET FROM 90-DAY TRASH
+// ---------------------------------------------------------
+router.post("/:id/restore", protect, async (req, res) => {
+  try {
+    const net = await SafetyNet.findById(req.params.id);
+    if (!net) {
+      return res.status(404).json({ message: "Safety net not found" });
+    }
+
+    const isCreator = net.createdBy.toString() === req.user._id.toString();
+    if (!isCreator) {
+      return res
+        .status(403)
+        .json({ message: "Only the creator can restore this Safety Net" });
+    }
+
+    const restored = await SafetyNet.findByIdAndUpdate(
+      req.params.id,
+      {
+        $set: { deletedAt: null, purgeAfter: null },
+        $pull: { hiddenFor: req.user._id },
+      },
+      { new: true },
+    );
+
+    if (restored.shareToMe) {
+      await PrivateNote.findOneAndUpdate(
+        { ownerId: req.user._id, sourceSafetyNetId: restored._id },
+        { $set: { deletedAt: null, purgeAfter: null } },
+      );
+    }
+
+    res.status(200).json({
+      message: "Safety Net restored",
+      safetyNet: restored,
+    });
+  } catch (error) {
+    res.status(500).json({ message: "Restore failed", error: error.message });
+  }
+});
+
+// ---------------------------------------------------------
+// 7. SOFT DELETE (90-DAY TRASH) OR HARD DELETE (?permanent=true)
 // ---------------------------------------------------------
 router.delete("/:id", protect, async (req, res) => {
   try {
     const net = await SafetyNet.findById(req.params.id);
-    if (!net) return res.status(404).json({ message: "Safety net not found" });
+    if (!net) {
+      return res.status(404).json({ message: "Safety net not found" });
+    }
 
     const userId = req.user._id;
-    const family = await Family.findById(net.family);
     const isCreator = net.createdBy.toString() === userId.toString();
+    const isPermanent =
+      req.query.permanent === "true" ||
+      req.query.hard === "true" ||
+      req.body?.permanent === true;
+
+    if (net.shareToMe && !isCreator) {
+      return res.status(404).json({ message: "Safety net not found" });
+    }
+
+    if (isPermanent) {
+      if (!isCreator) {
+        return res.status(403).json({
+          message: "Only the creator can permanently delete this Safety Net",
+        });
+      }
+
+      if (net.shareToMe) {
+        await PrivateNote.deleteOne({
+          ownerId: userId,
+          sourceSafetyNetId: net._id,
+        });
+      }
+
+      await SafetyNet.findByIdAndDelete(req.params.id);
+      return res.status(200).json({
+        message: "Safety Net permanently deleted",
+        deletedId: req.params.id,
+        permanent: true,
+      });
+    }
+
+    const family = await Family.findById(net.family);
     const isAssigned = net.assignedUsers.some(
-      (u) => u.toString() === userId.toString()
+      (u) => u.toString() === userId.toString(),
     );
     const isOwner = family ? isUserOwner(family, userId) : false;
 
@@ -303,7 +540,32 @@ router.delete("/:id", protect, async (req, res) => {
       return res.status(403).json({ message: "Unauthorized action" });
     }
 
-    // Hide for the requester only instead of deleting globally
+    if (isCreator) {
+      const now = new Date();
+      const purgeAfter = new Date(now.getTime() + NINETY_DAYS_MS);
+
+      const trashed = await SafetyNet.findByIdAndUpdate(
+        req.params.id,
+        {
+          $set: { deletedAt: now, purgeAfter },
+        },
+        { new: true },
+      );
+
+      if (net.shareToMe) {
+        await PrivateNote.findOneAndUpdate(
+          { ownerId: userId, sourceSafetyNetId: net._id },
+          { $set: { deletedAt: now, purgeAfter } },
+        );
+      }
+
+      return res.status(200).json({
+        message: "Moved to Trash for 90 days",
+        safetyNet: trashed,
+        purgeAfter,
+      });
+    }
+
     await SafetyNet.findByIdAndUpdate(req.params.id, {
       $addToSet: { hiddenFor: userId },
     });
@@ -315,7 +577,7 @@ router.delete("/:id", protect, async (req, res) => {
 });
 
 // ---------------------------------------------------------
-// 5️⃣ GET VAULTS ASSIGNED TO ME (Excludes hidden items)
+// 8. GET VAULTS ASSIGNED TO ME (Excludes shareToMe & trashed)
 // ---------------------------------------------------------
 router.get("/assigned/:familyId", protect, async (req, res) => {
   try {
@@ -324,7 +586,9 @@ router.get("/assigned/:familyId", protect, async (req, res) => {
 
     const vaults = await SafetyNet.find({
       family: familyId,
+      shareToMe: { $ne: true },
       assignedUsers: req.user._id,
+      deletedAt: null,
       hiddenFor: { $ne: req.user._id },
       triggerDate: { $lte: now },
     })
