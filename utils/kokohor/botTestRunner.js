@@ -2,9 +2,11 @@ const BotTestRun = require("../../models/kokohor/BotTestRun");
 const {
   buildActionContext,
   performAction,
+  commentOnSpecificPost,
   engagementCandidates,
   ACTION_TYPES,
 } = require("./botEngine");
+const pacing = require("./botPacing");
 
 /**
  * Sequential runner for admin test batches.
@@ -86,7 +88,26 @@ async function getActiveRun() {
  * the background so the HTTP request isn't held open for the length of a
  * 1000-item batch.
  */
-async function startRun({ total, types, pacingMs, startedBy }) {
+/**
+ * Pacing for a targeted campaign: N comments spread evenly across the
+ * chosen window, with the per-item gap jittered ±25% so they don't arrive
+ * on a metronome. 80 comments in 60 minutes is one roughly every 45
+ * seconds, not 80 at once.
+ */
+function campaignPacing(total, windowMinutes) {
+  const windowMs = Math.max(1, windowMinutes) * 60 * 1000;
+  const even = Math.floor(windowMs / Math.max(1, total));
+  return Math.min(Math.max(even, MIN_PACING_MS), 10 * 60 * 1000);
+}
+
+async function startRun({
+  total,
+  types,
+  pacingMs,
+  startedBy,
+  targetContentId = null,
+  windowMinutes = null,
+}) {
   await reconcileStaleRuns();
 
   const existing = await BotTestRun.findOne({ status: "running" });
@@ -97,10 +118,18 @@ async function startRun({ total, types, pacingMs, startedBy }) {
   const ctxProbe = await buildActionContext();
   if (ctxProbe.error) return { error: ctxProbe.error };
 
+  // A targeted campaign derives its pacing from the window; a plain test
+  // run uses the requested pacing.
+  const resolvedPacing = targetContentId && windowMinutes
+    ? campaignPacing(total, windowMinutes)
+    : Math.min(Math.max(Number(pacingMs) || 400, MIN_PACING_MS), MAX_PACING_MS);
+
   const run = await BotTestRun.create({
     total,
-    types: resolveTypes(types),
-    pacingMs: Math.min(Math.max(Number(pacingMs) || 400, MIN_PACING_MS), MAX_PACING_MS),
+    types: targetContentId ? ["comment"] : resolveTypes(types),
+    pacingMs: resolvedPacing,
+    targetContentId,
+    windowMinutes,
     startedBy,
   });
 
@@ -123,7 +152,7 @@ async function execute(runId, ctx) {
       // Re-read the control fields each item: this is how cancel arrives,
       // and it keeps the loop honest about the run's real state.
       const run = await BotTestRun.findById(runId).select(
-        "total completed succeeded skipped failed types pacingMs cancelRequested status"
+        "total completed succeeded skipped failed types pacingMs cancelRequested status targetContentId windowMinutes"
       );
       if (!run || run.status !== "running") break;
       if (run.cancelRequested) {
@@ -155,14 +184,47 @@ async function execute(runId, ctx) {
         break;
       }
 
-      const action = run.types[Math.floor(Math.random() * run.types.length)];
+      const action = run.targetContentId
+        ? "comment"
+        : run.types[Math.floor(Math.random() * run.types.length)];
       const index = run.completed + 1;
+
+      // Respect the global pacing floor: wait for this action type to come
+      // due rather than consuming an item as a skip. The wait is sliced so
+      // the stop button still responds within a few seconds.
+      let waitMs = pacing.msUntilDue(action);
+      while (waitMs > 0) {
+        const fresh = await BotTestRun.findById(runId).select("cancelRequested status");
+        if (!fresh || fresh.status !== "running" || fresh.cancelRequested) break;
+        await BotTestRun.updateOne(
+          { _id: runId },
+          {
+            $set: {
+              currentActivity: `waiting ${Math.ceil(waitMs / 1000)}s before next ${action}`,
+              heartbeatAt: new Date(),
+            },
+          }
+        );
+        await sleep(Math.min(waitMs, 5000));
+        waitMs = pacing.msUntilDue(action);
+      }
+
+      const stillRunning = await BotTestRun.findById(runId).select("cancelRequested status");
+      if (!stillRunning || stillRunning.status !== "running" || stillRunning.cancelRequested) {
+        continue;
+      }
 
       let outcome = "skip";
       let detail = "nothing eligible";
       try {
-        const result = await performAction(action, ctxLocal);
-        if (result) {
+        const result = run.targetContentId
+          ? await commentOnSpecificPost(run.targetContentId, ctxLocal)
+          : await performAction(action, ctxLocal);
+        if (result?.error) throw new Error(result.error);
+        if (result?.skipped) {
+          outcome = "skip";
+          detail = result.reason || "skipped";
+        } else if (result) {
           outcome = "ok";
           detail = [result.kind, result.topic || result.persona, result.source]
             .filter(Boolean)
@@ -200,7 +262,7 @@ async function execute(runId, ctx) {
 
       // Refresh the candidate pool periodically so later items can act on
       // what earlier ones created, without a query per item.
-      if (index % REFRESH_EVERY === 0) {
+      if (!run.targetContentId && index % REFRESH_EVERY === 0) {
         try {
           ctxLocal = { ...ctxLocal, candidates: await engagementCandidates() };
         } catch {
@@ -208,8 +270,10 @@ async function execute(runId, ctx) {
         }
       }
 
-      // The pacing that makes items drop one by one rather than at once.
-      await sleep(run.pacingMs);
+      // The global pacing floor is the real throttle now; this short sleep
+      // just keeps the loop from spinning when actions come back instantly
+      // (e.g. reactions, whose floor can be as low as 2 seconds).
+      await sleep(Math.min(run.pacingMs, 2000));
     }
   } catch (err) {
     console.error("[botTestRunner] loop error:", err);
@@ -241,6 +305,7 @@ async function cancelRun(runId) {
 
 module.exports = {
   startRun,
+  campaignPacing,
   cancelRun,
   getActiveRun,
   reconcileStaleRuns,

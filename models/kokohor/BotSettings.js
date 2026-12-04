@@ -84,6 +84,18 @@ const BotSettingsSchema = new mongoose.Schema(
       min: 1,
       max: 10,
     },
+    /**
+     * How far apart newly AUTHORED posts are spaced. Separate from the
+     * comment/reaction floors because a post is the most visible thing a
+     * bot does, and admins want direct control over how fast the feed
+     * fills with new content.
+     */
+    postSpacing: {
+      type: String,
+      enum: ["x1_5", "x5_10", "x30_60"],
+      default: "x1_5",
+    },
+
     /** Comments left per run, across recent public posts. */
     commentsPerRun: {
       type: Number,
@@ -148,6 +160,14 @@ BotSettingsSchema.statics.getSettings = async function () {
 
 // Matches the convention used by UnifiedContent: constants hang off the
 // model as statics, so `Model.FREQUENCY_MODES` and destructuring both work.
+/** Minutes between authored posts for each spacing preset. */
+const POST_SPACING_PRESETS = {
+  x1_5: { label: "1–5 minutes", minMs: 60 * 1000, maxMs: 5 * 60 * 1000 },
+  x5_10: { label: "5–10 minutes", minMs: 5 * 60 * 1000, maxMs: 10 * 60 * 1000 },
+  x30_60: { label: "30–60 minutes", minMs: 30 * 60 * 1000, maxMs: 60 * 60 * 1000 },
+};
+
+BotSettingsSchema.statics.POST_SPACING_PRESETS = POST_SPACING_PRESETS;
 BotSettingsSchema.statics.FREQUENCY_MODES = FREQUENCY_MODES;
 BotSettingsSchema.statics.ACTIONS_PER_HOUR = ACTIONS_PER_HOUR;
 BotSettingsSchema.statics.MAX_ACTIONS_PER_TICK = MAX_ACTIONS_PER_TICK;

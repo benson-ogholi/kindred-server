@@ -41,6 +41,11 @@ const notificationSchema = new mongoose.Schema(
         "SAFETY_NET_RELEASED",
         "GROUP_CALL_MISSED",
         "MENTION", // @mentioned in a post or comment
+        "POST_COMMENT", // someone commented on my post
+        "THREAD_COMMENT", // someone commented on a thread I'm in
+        "FAMILY_MESSAGE", // a message was sent to a family I belong to
+        "MEETING_SCHEDULED",
+        "MEETING_REMINDER",
       ],
     },
     title: {
@@ -54,6 +59,31 @@ const notificationSchema = new mongoose.Schema(
     relatedId: {
       type: mongoose.Schema.Types.ObjectId,
     },
+
+    /**
+     * Where tapping this notification should go. Mirrored into the push
+     * payload so a tap opens the same place whether it arrived as a push
+     * or was read later from the notifications centre.
+     */
+    target: {
+      postId: { type: mongoose.Schema.Types.ObjectId, default: null },
+      commentId: { type: String, default: null },
+      familyId: { type: mongoose.Schema.Types.ObjectId, default: null },
+      meetingId: { type: mongoose.Schema.Types.ObjectId, default: null },
+      roomId: { type: String, default: null },
+    },
+
+    /**
+     * Idempotency key: one row per (recipient, event). A unique partial
+     * index makes a duplicate insert fail at the database rather than
+     * relying on every caller to check first — which is what stops a user
+     * who is BOTH the post author and a thread participant from being
+     * notified twice for one comment.
+     */
+    dedupeKey: {
+      type: String,
+      default: null,
+    },
     isRead: {
       type: Boolean,
       default: false,
@@ -61,5 +91,13 @@ const notificationSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+// One notification per recipient per event. Partial so the vast majority
+// of rows (which have no dedupe key) are unaffected.
+notificationSchema.index(
+  { recipient: 1, dedupeKey: 1 },
+  { unique: true, partialFilterExpression: { dedupeKey: { $type: "string" } } }
+);
+notificationSchema.index({ recipient: 1, createdAt: -1 });
 
 module.exports = mongoose.model("Notification", notificationSchema);

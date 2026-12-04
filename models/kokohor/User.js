@@ -220,7 +220,31 @@ const userSchema = new mongoose.Schema(
         type: Boolean,
         default: true,
       },
+      /** Messages sent to a family this user belongs to. */
+      familyMessages: {
+        type: Boolean,
+        default: true,
+      },
+      /** Comments on this user's posts, and on threads they're part of. */
+      postComments: {
+        type: Boolean,
+        default: true,
+      },
+      /** Reminders before a scheduled meeting. */
+      meetingReminders: {
+        type: Boolean,
+        default: true,
+      },
     },
+
+    /**
+     * Families this user has muted. Per-family rather than a single global
+     * switch, so a busy family circle can be silenced without losing
+     * notifications from the others.
+     */
+    mutedFamilies: [
+      { type: mongoose.Schema.Types.ObjectId, ref: "Family" },
+    ],
 
     /* 👶 PARENTAL CONTROLS
      * Two sides of the same relationship:

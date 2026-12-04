@@ -13,6 +13,10 @@ const {
 const { PUBLIC_FEED_ROOM, familyRoom, userRoom } = require("../../config/kokohor/socketRooms");
 const { recordHashtags } = require("../../utils/kokohor/botEngine");
 const { maybeScheduleBotReply } = require("../../utils/kokohor/botConversation");
+const {
+  notifyPostComment,
+  notifyFamilyMessage,
+} = require("../../utils/kokohor/notifyEvents");
 const { getModeration } = require("../../utils/kokohor/moderation");
 const Notification = require("../../models/kokohor/Notification");
 
@@ -205,6 +209,20 @@ exports.create = async (req, res) => {
 
     broadcast(req, "kokohor:feed:created", content);
 
+    // Family chat message → notify the other members (minus the sender,
+    // minus anyone who muted that family). Dedupe is keyed on the message
+    // id, so a socket replay or a double submit notifies nobody twice.
+    if (type === "message" && content.family) {
+      notifyFamilyMessage({
+        familyId: content.family,
+        messageId: content._id,
+        actorId: req.user._id,
+        text: content.body || content.title || "",
+      }).catch((e) =>
+        console.error("[unifiedContent] family message notifications:", e.message)
+      );
+    }
+
     // Count hashtags from real posts toward the trends board, not just bot
     // ones — otherwise "trending" would only ever reflect generated content.
     // Fire-and-forget: a trends write must never fail a post.
@@ -329,7 +347,16 @@ exports.getFeed = async (req, res) => {
         .skip(skip)
         .limit(Number(limit))
         .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
-        .populate("originalAuthor", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"),
+        .populate("originalAuthor", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
+        // Comment authors were NOT populated here, only on the single-post
+        // fetch — which is why a comment preview on the feed showed
+        // "Someone" and a default avatar until you opened the post. Mongoose
+        // batches this into one $in query for the whole page, so it is one
+        // extra query per page rather than one per post.
+        .populate(
+          "comments.author",
+          "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"
+        ),
       UnifiedContent.countDocuments(filter),
     ]);
 
@@ -355,7 +382,13 @@ exports.getPublicFeed = async (req, res) => {
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(Number(limit))
-      .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
+      .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
+      // Same reason as the family feed above: without this, comment
+      // previews render as "Someone" with a default avatar.
+      .populate(
+        "comments.author",
+        "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"
+      );
 
     res.json({ items, page: Number(page), limit: Number(limit) });
   } catch (err) {
@@ -526,6 +559,14 @@ exports.addComment = async (req, res) => {
     // commenting, and the helper swallows its own errors.
     maybeScheduleBotReply({ content, comment, authorId: req.user._id }).catch(
       (e) => console.error("[unifiedContent] bot reply scheduling:", e.message)
+    );
+
+    // Notify the post author and everyone already in the thread. Dedupe is
+    // enforced on the Notification collection, so a user who is both gets
+    // exactly one. Fire-and-forget: a notification failure must not fail
+    // the comment itself.
+    notifyPostComment({ content, comment, actorId: req.user._id }).catch((e) =>
+      console.error("[unifiedContent] comment notifications:", e.message)
     );
 
     gamificationService

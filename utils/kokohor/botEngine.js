@@ -4,6 +4,7 @@ const UnifiedContent = require("../../models/kokohor/UnifiedContent");
 const BotSettings = require("../../models/kokohor/BotSettings");
 const Trend = require("../../models/kokohor/Trend");
 const { chatCompletion } = require("./aiProvider");
+const pacing = require("./botPacing");
 const { humanizeTypos } = require("./humanize");
 const {
   fullRoster,
@@ -746,14 +747,18 @@ const ACTION_WEIGHTS = [
   ["familyShare", 4],
 ];
 
-function weightedAction() {
-  const total = ACTION_WEIGHTS.reduce((sum, [, w]) => sum + w, 0);
+function weightedAction(allowed = null) {
+  const pool = allowed
+    ? ACTION_WEIGHTS.filter(([a]) => allowed.includes(a))
+    : ACTION_WEIGHTS;
+  if (!pool.length) return null;
+  const total = pool.reduce((sum, [, w]) => sum + w, 0);
   let roll = Math.random() * total;
-  for (const [action, w] of ACTION_WEIGHTS) {
+  for (const [action, w] of pool) {
     roll -= w;
     if (roll <= 0) return action;
   }
-  return "react";
+  return pool[0][0];
 }
 
 /**
@@ -841,6 +846,73 @@ function pickFittingBot(botUsers, analysis, excludeIds, rosterByEmail) {
  * the bot's persona line, which is only ever reached once personaFits has
  * already confirmed the persona suits this item.
  */
+/**
+ * Poll-aware comment material.
+ *
+ * A poll is not a post with a question on it — the options ARE the
+ * content, and a comment that ignores them ("nice one", "true talk")
+ * reads as a bot that didn't look. These helpers make both the prompt and
+ * the fallback engage with the actual choices on the table.
+ */
+function pollOptions(item) {
+  const raw = item?.meta?.options;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((o) => ({
+      text: typeof o === "string" ? o : o?.text,
+      votes: Array.isArray(o?.votes) ? o.votes.length : 0,
+    }))
+    .filter((o) => o.text);
+}
+
+/** The options written out for the prompt, numbered and with vote counts. */
+function describePoll(item) {
+  const opts = pollOptions(item);
+  const total = opts.reduce((sum, o) => sum + o.votes, 0);
+  const lines = opts
+    .map(
+      (o, i) =>
+        `  ${i + 1}. "${o.text}"${
+          total > 0 ? ` — ${o.votes} vote${o.votes === 1 ? "" : "s"}` : ""
+        }`
+    )
+    .join("\n");
+  return { opts, total, lines };
+}
+
+/**
+ * A fallback that still names a real option, so even with no AI the
+ * comment shows it read the poll.
+ */
+const POLL_COMMENT_TEMPLATES = [
+  (a) => `${a} for me, no argument.`,
+  (a) => `Omo, ${a} every single time.`,
+  (a, b) => `It's between ${a} and ${b} honestly.`,
+  (a) => `Anybody wey no pick ${a} never try am properly.`,
+  (a, b) => `${a}. And I no even think am twice. ${b ? `${b} dey try sha.` : ""}`.trim(),
+  (a) => `I voted ${a}. Easy choice.`,
+  (a, b) => `${b ? `People go say ${b}, but ${a} carry am.` : `${a} carry am.`}`,
+  (a) => `${a} abeg. This one no need debate.`,
+  (a, b) => `Hard one. ${a} by small margin over ${b}.`,
+  (a) => `Na ${a}. I no dey argue with anybody today.`,
+];
+
+function pollCommentFallback(item) {
+  const opts = pollOptions(item);
+  if (!opts.length) return null;
+
+  const shuffledOpts = shuffled(opts);
+  const a = shuffledOpts[0].text;
+  const b = shuffledOpts[1]?.text || "";
+  const tpl = pick(POLL_COMMENT_TEMPLATES);
+  // Two-option templates need a second choice; fall back to a one-option
+  // template when the poll only has one usable option.
+  if (tpl.length > 1 && !b) {
+    return `${a} for me, no argument.`;
+  }
+  return tpl(a, b);
+}
+
 async function composeComment(
   botProfile,
   persona,
@@ -854,22 +926,26 @@ async function composeComment(
   // instead of repeating one. The duplicate check in actComment drops any
   // that still collide.
   const fbPool = commentFallbacks(persona);
+  // A poll fallback names a real option, so even with no AI available the
+  // comment demonstrably engaged with the choices.
   const fallback =
-    typeof variety.position === "number"
+    (item.type === "poll" ? pollCommentFallback(item) : null) ||
+    (typeof variety.position === "number"
       ? fbPool[variety.position % fbPool.length]
-      : pick(fbPool);
+      : pick(fbPool));
 
-  const subject =
-    item.type === "poll"
-      ? `a poll: "${item.title || item.body || ""}" with options: ${(
-          item.meta?.options || []
-        )
-          .map((o) => (typeof o === "string" ? o : o?.text))
-          .filter(Boolean)
-          .join(" / ")}`
-      : `a ${item.type === "news" ? "news item" : "post"}: "${(
-          item.title ? `${item.title}. ` : ""
-        )}${(item.body || "").slice(0, 400)}"`;
+  const isPoll = item.type === "poll";
+  const poll = isPoll ? describePoll(item) : null;
+
+  const subject = isPoll
+    ? `a poll asking: "${item.title || item.body || ""}"
+
+The options are:
+${poll.lines}
+${poll.total > 0 ? `\n(${poll.total} vote${poll.total === 1 ? "" : "s"} so far.)` : ""}`
+    : `a ${item.type === "news" ? "news item" : "post"}: "${(
+        item.title ? `${item.title}. ` : ""
+      )}${(item.body || "").slice(0, 400)}"`;
 
   // Rotate the angle by position so a long thread reads as a conversation
   // rather than a hundred variations of "well said".
@@ -901,6 +977,13 @@ ${
 
 Rules:
 - Respond to what this specific item actually says. Do not change the subject.
+${
+  isPoll
+    ? `- This is a POLL. Read the question and EVERY option above before writing.
+- Your reply must engage with the actual choices: pick one by name and say why, weigh two against each other, or react to how the votes are going. Name at least one option word-for-word.
+- Do NOT write a generic reaction like "nice one" or "true talk" — that reads as not having looked at the poll.`
+    : ""
+}
 - Under 120 characters. One sentence, maybe two.
 ${NIGERIAN_VOICE_RULES}
 - Stay strictly on the topic above. No betting talk unless the item is about sports. No politics.
@@ -934,7 +1017,7 @@ ${NIGERIAN_VOICE_RULES}
 }
 
 /** One comment on one fitting item. */
-async function actComment(candidates, botUsers, rosterByEmail, settings) {
+async function actComment(candidates, botUsers, rosterByEmail, settings, opts = {}) {
   const botIdSet = new Set(botUsers.map((u) => String(u._id)));
   const hourAgo = Date.now() - 60 * 60 * 1000;
 
@@ -944,8 +1027,12 @@ async function actComment(candidates, botUsers, rosterByEmail, settings) {
       botIdSet.has(String(c.author))
     );
     // This item's OWN target, not a shared ceiling — most posts stop well
-    // short of the maximum, and some get nothing at all.
-    if (botComments.length >= commentTargetFor(item._id)) return false;
+    // short of the maximum, and some get nothing at all. An admin campaign
+    // overrides it deliberately, but never the hard ceiling below.
+    if (botComments.length >= HARD_COMMENT_CEILING) return false;
+    if (!opts.ignoreItemTarget && botComments.length >= commentTargetFor(item._id)) {
+      return false;
+    }
     // Pace: however large the ceiling, only so many may land per hour, so
     // a post fills like a real thread instead of all at once.
     const recent = botComments.filter(
@@ -953,6 +1040,7 @@ async function actComment(candidates, botUsers, rosterByEmail, settings) {
     );
     // Jittered hourly pace: a fixed number would make every busy thread
     // fill at an identical, visibly mechanical rate.
+    if (opts.ignoreItemTarget) return true; // campaign pacing is the throttle
     const hourlyCap = Math.max(
       2,
       Math.round(MAX_BOT_COMMENTS_PER_ITEM_PER_HOUR * (0.5 + Math.random()))
@@ -1281,6 +1369,41 @@ async function actFamilyShare(botUsers, rosterByEmail) {
   return { kind: "familyShare", source: "local", family: family.familyName };
 }
 
+/**
+ * Adds ONE bot comment to a SPECIFIC post — the unit of an admin comment
+ * campaign.
+ *
+ * Goes through the same `actComment` path as everything else by handing it
+ * a one-item candidate pool, so topic matching, persona fit, the per-bot
+ * cap, feed-wide deduplication and the humanize pass all apply unchanged.
+ * The only thing bypassed is the per-item engagement TARGET: an admin
+ * asking for 80 comments on a post has overridden that judgement
+ * deliberately.
+ */
+async function commentOnSpecificPost(contentId, ctx) {
+  const item = await UnifiedContent.findById(contentId).select(
+    "_id type title body meta comments reactions author repostOf family createdAt"
+  );
+  if (!item) return { error: "post not found" };
+
+  const analysis = analyzeItem(item);
+  if (!analysis.engageable) {
+    return { skipped: true, reason: "topic not suitable for bot engagement" };
+  }
+
+  // A one-item pool. actComment's own hourly and per-bot limits still
+  // apply; the campaign's pacing is what keeps it under them.
+  const pool = [{ item, analysis, isHumanAuthored: true }];
+  const result = await actComment(
+    pool,
+    ctx.botUsers,
+    ctx.rosterByEmail,
+    ctx.settings,
+    { ignoreItemTarget: true }
+  );
+  return result || { skipped: true, reason: "no eligible bot or duplicate" };
+}
+
 /* ───────────────────── single action (shared code path) ───────────────── */
 
 /**
@@ -1293,6 +1416,10 @@ async function actFamilyShare(botUsers, rosterByEmail) {
  */
 async function buildActionContext() {
   const settings = await BotSettings.getSettings();
+  // Apply the admin's post-spacing choice; re-read every time so a change
+  // takes effect on the next tick without a restart.
+  const preset = BotSettings.POST_SPACING_PRESETS?.[settings.postSpacing];
+  pacing.setPostSpacing(preset || null);
   const family = await Family.findOne({ familyName: BOT_FAMILY_NAME });
   if (!family) return { error: "bots not seeded yet" };
 
@@ -1328,26 +1455,46 @@ const ACTION_TYPES = [
  * Performs exactly ONE action and returns its result (or null when there
  * was nothing eligible to act on — a skip, not an error).
  */
-async function performAction(action, ctx) {
+async function performAction(action, ctx, opts = {}) {
   const { settings, family, botUsers, rosterByEmail, idByEmail } = ctx;
   const pool = ctx.candidates || [];
 
+  // Global pacing floor. Enforced HERE rather than in each caller, so the
+  // scheduler, the admin test runner and campaigns are all bound by it —
+  // a 100-item test run paces itself exactly like normal activity.
+  if (!opts.ignorePacing && !pacing.isDue(action)) {
+    return {
+      paced: true,
+      kind: action,
+      waitMs: pacing.msUntilDue(action),
+    };
+  }
+
+  let result = null;
   if (action === "post" || action === "news") {
     const made = await createBotPosts(1, idByEmail, family, rosterByEmail, settings);
-    return made.length
+    result = made.length
       ? { kind: action, source: made[0].source, persona: made[0].persona }
       : null;
-  }
-  if (action === "poll") {
+  } else if (action === "poll") {
     const made = await createBotPoll(idByEmail, family, rosterByEmail, settings);
-    return made ? { kind: "poll", source: made.source, persona: made.persona } : null;
+    result = made ? { kind: "poll", source: made.source, persona: made.persona } : null;
+  } else if (action === "comment") {
+    result = await actComment(pool, botUsers, rosterByEmail, settings);
+  } else if (action === "react") {
+    result = await actReact(pool, botUsers, rosterByEmail);
+  } else if (action === "vote") {
+    result = await actVote(pool, botUsers, rosterByEmail);
+  } else if (action === "reshare") {
+    result = await actReshare(pool, botUsers, rosterByEmail, family);
+  } else if (action === "familyShare") {
+    result = await actFamilyShare(botUsers, rosterByEmail);
   }
-  if (action === "comment") return actComment(pool, botUsers, rosterByEmail, settings);
-  if (action === "react") return actReact(pool, botUsers, rosterByEmail);
-  if (action === "vote") return actVote(pool, botUsers, rosterByEmail);
-  if (action === "reshare") return actReshare(pool, botUsers, rosterByEmail, family);
-  if (action === "familyShare") return actFamilyShare(botUsers, rosterByEmail);
-  return null;
+
+  // Only a real action starts a cooldown. A skip must not throttle the
+  // next attempt, or a quiet feed would slow itself down indefinitely.
+  if (result) pacing.markPerformed(action);
+  return result;
 }
 
 /* ────────────────────────────────── run ───────────────────────────────── */
@@ -1407,7 +1554,12 @@ async function runBotCycle({ force = false, actionBudget = null } = {}) {
     };
 
     for (let i = 0; i < budget; i++) {
-      const action = weightedAction();
+      // Only consider action types whose pacing floor has elapsed —
+      // otherwise the tick burns its whole budget on paced-out attempts.
+      const availableTypes = pacing.dueActions(ACTION_WEIGHTS.map(([a]) => a));
+      if (!availableTypes.length) break;
+      const action = weightedAction(availableTypes);
+      if (!action) break;
       let result = null;
 
       if (action === "post" || action === "news") {
@@ -1711,6 +1863,7 @@ module.exports = {
   purgeBotsIfExpired,
   buildActionContext,
   performAction,
+  commentOnSpecificPost,
   ACTION_TYPES,
   engagementCandidates,
   deleteBotAccountsOnly,

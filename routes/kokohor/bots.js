@@ -8,9 +8,11 @@ const {
 } = require("../../utils/kokohor/authorizedSenders");
 
 const BotSettings = require("../../models/kokohor/BotSettings");
+const BotSettingsModel = BotSettings;
 const { FREQUENCY_MODES } = require("../../models/kokohor/BotSettings");
 const Trend = require("../../models/kokohor/Trend");
 const BotTestRun = require("../../models/kokohor/BotTestRun");
+const UnifiedContent = require("../../models/kokohor/UnifiedContent");
 const {
   startRun,
   cancelRun,
@@ -19,6 +21,7 @@ const {
   ACTION_TYPES,
 } = require("../../utils/kokohor/botTestRunner");
 const { providerStatus, PROVIDERS } = require("../../utils/kokohor/aiProvider");
+const pacing = require("../../utils/kokohor/botPacing");
 const {
   seedBots,
   runBotCycle,
@@ -48,6 +51,8 @@ const serializeRun = (run) => ({
   status: run.status,
   types: run.types,
   pacingMs: run.pacingMs,
+  targetContentId: run.targetContentId || null,
+  windowMinutes: run.windowMinutes || null,
   currentActivity: run.currentActivity,
   cancelRequested: run.cancelRequested,
   startedBy: run.startedBy,
@@ -144,6 +149,12 @@ router.get("/settings", protect, async (req, res) => {
           daysUntilPurge === null ? null : Number(daysUntilPurge.toFixed(1)),
         purgeAfterDays: PURGE_AFTER_DAYS,
         botProvider: s.botProvider || "grok",
+        postSpacing: s.postSpacing || "x1_5",
+        postSpacingPresets: Object.entries(
+          BotSettingsModel.POST_SPACING_PRESETS || {}
+        ).map(([key, v]) => ({ key, label: v.label })),
+        // The global floors, so the admin screen can show real ETAs.
+        pacing: pacing.snapshot(),
         // Which provider will actually answer, which keys are present, and
         // the model each would use — so the admin screen can show the
         // truth rather than just the stored preference.
@@ -177,6 +188,7 @@ router.patch("/settings", protect, requireAuthorizedSender, async (req, res) => 
       postsPerRun,
       commentsPerRun,
       botProvider,
+      postSpacing,
     } = req.body || {};
     const s = await BotSettings.getSettings();
 
@@ -222,6 +234,17 @@ router.patch("/settings", protect, requireAuthorizedSender, async (req, res) => 
       s.botProvider = botProvider;
     }
 
+    if (postSpacing !== undefined) {
+      const presets = Object.keys(BotSettingsModel.POST_SPACING_PRESETS || {});
+      if (!presets.includes(postSpacing)) {
+        return res.status(400).json({
+          success: false,
+          message: `postSpacing must be one of ${presets.join(", ")}`,
+        });
+      }
+      s.postSpacing = postSpacing;
+    }
+
     if (useBots !== undefined) {
       const next = Boolean(useBots);
       if (next !== s.useBots) {
@@ -244,6 +267,7 @@ router.patch("/settings", protect, requireAuthorizedSender, async (req, res) => 
         postsPerRun: s.postsPerRun,
         commentsPerRun: s.commentsPerRun,
         botProvider: s.botProvider,
+        postSpacing: s.postSpacing,
         provider: providerStatus(s.botProvider),
         botsDisabledAt: s.botsDisabledAt,
         lastToggledBy: s.lastToggledBy,
@@ -385,6 +409,86 @@ router.post("/test-run", protect, requireAuthorizedSender, async (req, res) => {
     res.status(500).json({ success: false, message: "Failed to start test run" });
   }
 });
+
+/**
+ * POST /api/v1/bots/comment-campaign
+ * Adds N bot comments to ONE post, spread across a time window.
+ *
+ * Reuses the test-runner machinery, so progress is polled from the same
+ * GET /test-run endpoints and the same stop button works.
+ */
+router.post(
+  "/comment-campaign",
+  protect,
+  requireAuthorizedSender,
+  async (req, res) => {
+    try {
+      const { contentId, total, windowMinutes = 60 } = req.body || {};
+      const n = Number(total);
+      const win = Number(windowMinutes);
+
+      if (!contentId) {
+        return res
+          .status(400)
+          .json({ success: false, message: "contentId is required" });
+      }
+      if (!Number.isInteger(n) || n < 1 || n > 250) {
+        return res.status(400).json({
+          success: false,
+          message: "total must be a whole number between 1 and 250",
+        });
+      }
+      if (!Number.isFinite(win) || win < 1 || win > 1440) {
+        return res.status(400).json({
+          success: false,
+          message: "windowMinutes must be between 1 and 1440 (24 hours)",
+        });
+      }
+
+      const target = await UnifiedContent.findById(contentId).select(
+        "_id type title body"
+      );
+      if (!target) {
+        return res
+          .status(404)
+          .json({ success: false, message: "Post not found" });
+      }
+
+      const result = await startRun({
+        total: n,
+        startedBy: req.user.email,
+        targetContentId: target._id,
+        windowMinutes: win,
+      });
+      if (result.error) {
+        return res.status(409).json({
+          success: false,
+          message: result.error,
+          run: result.run ? serializeRun(result.run) : undefined,
+        });
+      }
+
+      console.log(
+        `[bots.campaign] ${req.user.email} queued ${n} comments on ${target._id} over ${win}m (~1 every ${Math.round(
+          result.run.pacingMs / 1000
+        )}s)`
+      );
+      res.json({
+        success: true,
+        run: serializeRun(result.run),
+        target: { _id: target._id, title: target.title || "", type: target.type },
+        // The comment floor (1–5 min) applies to campaigns too, so a tight
+        // window cannot actually be met — report the honest estimate.
+        estimate: pacing.estimateDuration("comment", n),
+      });
+    } catch (err) {
+      console.error("[bots.commentCampaign]", err);
+      res
+        .status(500)
+        .json({ success: false, message: "Failed to start comment campaign" });
+    }
+  }
+);
 
 /**
  * GET /api/v1/bots/test-run/:id

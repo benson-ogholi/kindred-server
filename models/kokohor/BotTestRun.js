@@ -54,6 +54,19 @@ const BotTestRunSchema = new mongoose.Schema(
     /** Milliseconds between items — the pacing that stops a burst. */
     pacingMs: { type: Number, default: 400 },
 
+    /**
+     * Set when this run targets ONE post (an admin comment campaign)
+     * rather than sweeping the feed. The runner then only comments on
+     * this item, and spaces the comments across `windowMinutes`.
+     */
+    targetContentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "UnifiedContent",
+      default: null,
+      index: true,
+    },
+    windowMinutes: { type: Number, default: null },
+
     startedBy: { type: String, required: true },
     startedAt: { type: Date, default: Date.now },
     finishedAt: { type: Date, default: null },
