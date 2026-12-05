@@ -20,6 +20,24 @@ const capitalizeName = (name) => {
     .join(" ");
 };
 
+// Helper: Consistent user payload builder
+const buildUserPayload = (user) => ({
+  id: user._id,
+  _id: user._id,
+  email: user.email,
+  firstName: user.firstName || "",
+  lastName: user.lastName || "",
+  phone: user.phone || "",
+  dateOfBirth: user.dateOfBirth || null,
+  avatarConfig: user.avatarConfig || null,
+  expoPushToken: user.expoPushToken || null,
+  notificationPreferences: user.notificationPreferences || {},
+  verificationStatus: user.verificationStatus || "unverified",
+  verificationBadgeVisible: user.verificationBadgeVisible ?? false,
+  lastLoginDevice: user.lastLoginDevice || "",
+  lastLoginAt: user.lastLoginAt || null,
+});
+
 // Generate 6-digit OTP
 const generateOtp = () =>
   Math.floor(100000 + Math.random() * 900000).toString();
@@ -60,8 +78,14 @@ router.post("/logout", async (req, res) => {
   }
 });
 
-// REGISTER - Send OTP to email
+// REGISTER - Auto-verified for now so users can log in immediately
 router.post("/register", async (req, res) => {
+  console.log("========================================");
+  console.log("➡️ [REGISTER] REQUEST BODY:", {
+    ...req.body,
+    password: req.body?.password ? "***HIDDEN***" : undefined,
+  });
+
   try {
     let { firstName, lastName, email, phone, dateOfBirth, password } = req.body;
 
@@ -94,43 +118,32 @@ router.post("/register", async (req, res) => {
       phone,
       dateOfBirth,
       password: hashedPassword,
-      isVerified: false,
+      isVerified: true, // Verification skipped for now
       avatarConfig: randomAvatarConfig(),
     });
     await user.save();
 
-    const otp = generateOtp();
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    const token = generateToken(user._id);
+    const responsePayload = {
+      message: "Registration successful",
+      isVerified: true,
+      token,
+      user: buildUserPayload(user),
+    };
 
-    await Otp.findOneAndUpdate(
-      { email, purpose: "verify" },
-      { otp, expiresAt, purpose: "verify" },
-      { upsert: true, new: true },
-    );
+    console.log("✅ [REGISTER] User created & auto-verified:", user.email);
+    console.log("========================================");
 
-    // Safe Email Sending
-    try {
-      await sendEmail({
-        to: email,
-        subject: "Your Kindred Verification Code",
-        text: `Your verification code is: ${otp}\nIt expires in 10 minutes.`,
-        template: "verification",
-      });
-    } catch (mailError) {
-      console.error(
-        "⚠️ Email failed to send, but registration continuing:",
-        mailError.message,
-      );
-    }
-
-    return res.json({ message: "OTP sent to your email (Bypass: 123456)" });
+    return res.json(responsePayload);
   } catch (error) {
-    console.error("🔥 Register error:", error);
-    return res.status(500).json({ message: "Server error" });
+    console.error("🔥 [REGISTER] ERROR:", error);
+    return res
+      .status(500)
+      .json({ message: "Server error", error: error.message });
   }
 });
 
-// VERIFY OTP (Updated with Bypass)
+// VERIFY OTP (Updated with Bypass + Full User/Token Payload)
 router.post("/verify-otp", async (req, res) => {
   try {
     let { email, otp } = req.body;
@@ -139,7 +152,7 @@ router.post("/verify-otp", async (req, res) => {
     }
     email = email.trim().toLowerCase();
 
-    const isMasterCode = otp === "123456";
+    const isMasterCode = String(otp).trim() === "123456";
     const otpRecord = await Otp.findOne({ email, otp, purpose: "verify" });
 
     const isValid =
@@ -155,13 +168,24 @@ router.post("/verify-otp", async (req, res) => {
       { new: true },
     );
 
-    if (!user) return res.status(404).json({ message: "User not found" });
+    if (!user) {
+      return res.status(404).json({ message: "User not found" });
+    }
 
     await Otp.deleteOne({ email, purpose: "verify" });
-    return res.json({ message: "Account verified successfully!" });
+
+    const token = generateToken(user._id);
+    return res.json({
+      message: "Account verified successfully!",
+      isVerified: true,
+      token,
+      user: buildUserPayload(user),
+    });
   } catch (error) {
-    console.error("🔥 Verify OTP error:", error);
-    return res.status(500).json({ message: "Server error" });
+    console.error("🔥 [VERIFY-OTP] ERROR:", error);
+    return res
+      .status(500)
+      .json({ message: "Server error", error: error.message });
   }
 });
 
@@ -206,9 +230,16 @@ router.post("/resend-otp", async (req, res) => {
   }
 });
 
-// LOGIN
+// LOGIN (Verification check skipped for now)
 router.post("/login", async (req, res) => {
-  console.log("➡️ LOGIN REQUEST RECEIVED");
+  console.log("========================================");
+  console.log("➡️ [LOGIN] REQUEST RECEIVED:", {
+    email: req.body?.email,
+    hasPassword: !!req.body?.password,
+    expoPushToken: req.body?.expoPushToken,
+    deviceName: req.body?.deviceName,
+  });
+
   try {
     let { email, password, expoPushToken } = req.body;
     if (!email || !password) {
@@ -221,39 +252,21 @@ router.post("/login", async (req, res) => {
     // 1. Find user
     const user = await User.findOne({ email });
     if (!user) {
+      console.log("❌ [LOGIN] No user found with email:", email);
       return res.status(400).json({ message: "Invalid credentials" });
     }
 
     // 2. Check password
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
+      console.log("❌ [LOGIN] Password mismatch for:", email);
       return res.status(400).json({ message: "Invalid credentials" });
     }
 
-    // 3. Check verification
+    // 3. Skip verification check for now & mark verified if still false
     if (!user.isVerified) {
-      const otp = generateOtp();
-      const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-      await Otp.findOneAndUpdate(
-        { email, purpose: "verify" },
-        { otp, expiresAt, purpose: "verify" },
-        { upsert: true },
-      );
-      try {
-        await sendEmail({
-          to: email,
-          subject: "Verify Your Account",
-          text: `Your code is: ${otp}`,
-          template: "verification",
-        });
-      } catch (e) {
-        console.error("❌ Email sending failed:", e.message);
-      }
-      return res.status(202).json({
-        message: "Account not verified",
-        isVerified: false,
-        email: user.email,
-      });
+      console.log("⏭️ [LOGIN] Skipping email verification for:", email);
+      user.isVerified = true;
     }
 
     // 4. Force update expoPushToken on every login if provided
@@ -266,9 +279,7 @@ router.post("/login", async (req, res) => {
       user.passcode = "";
     }
 
-    // 6. Auto-verify (identity badge) these accounts, every login and
-    // across account switches, regardless of what an earlier session did.
-    // Same list that gates announcement management, kept in one place.
+    // 6. Auto-verify (identity badge) these accounts
     if (isAuthorizedSender(email) && user.verificationStatus !== "verified") {
       user.verificationStatus = "verified";
       user.verificationReviewedAt = new Date();
@@ -276,43 +287,41 @@ router.post("/login", async (req, res) => {
     }
 
     // 7. Log the device used on this (latest) login.
-    const deviceLabel = String(req.body.deviceName || req.headers["user-agent"] || "Unknown device").slice(0, 200);
+    const deviceLabel = String(
+      req.body.deviceName || req.headers["user-agent"] || "Unknown device",
+    ).slice(0, 200);
     user.lastLoginDevice = deviceLabel;
     user.lastLoginAt = new Date();
 
     await user.save();
 
-    // 8. 18+ AUTOMATIC GRADUATION — if a managed child has reached 18, this
-    // cuts the guardian link, clears every restriction and notifies both
-    // sides. Idempotent, so running it on each login is safe and means the
-    // transition happens without anyone having to trigger it.
+    // 8. 18+ AUTOMATIC GRADUATION
     try {
       await graduateIfAdult(user);
     } catch (e) {
-      console.error("[auth/login] graduation check failed:", e.message);
+      console.error("⚠️ [LOGIN] graduation check failed:", e.message);
     }
 
-    // 6. Successful login response
+    // 9. Successful login response
     const token = generateToken(user._id);
-    return res.json({
+    const loginPayload = {
       message: "Login successful",
       isVerified: true,
       token,
-      user: {
-        id: user._id,
-        email: user.email,
-        firstName: user.firstName,
-        lastName: user.lastName,
-        expoPushToken: user.expoPushToken,
-        notificationPreferences: user.notificationPreferences,
-        verificationStatus: user.verificationStatus,
-        verificationBadgeVisible: user.verificationBadgeVisible,
-        lastLoginDevice: user.lastLoginDevice,
-        lastLoginAt: user.lastLoginAt,
-      },
-    });
+      user: buildUserPayload(user),
+    };
+
+    console.log(
+      "✅ [LOGIN] 200 SUCCESS:",
+      user.email,
+      "| firstName:",
+      user.firstName,
+    );
+    console.log("========================================");
+
+    return res.json(loginPayload);
   } catch (error) {
-    console.error("🔥 LOGIN ERROR:", error);
+    console.error("🔥 [LOGIN] CRASH ERROR:", error);
     return res
       .status(500)
       .json({ message: "Server error", error: error.message });
@@ -370,7 +379,7 @@ router.post("/reset-password", async (req, res) => {
         .json({ message: "Password must be at least 6 characters" });
     }
 
-    const isMasterCode = otp === "123456";
+    const isMasterCode = String(otp).trim() === "123456";
     const otpRecord = await Otp.findOne({ email, otp, purpose: "reset" });
 
     const isValid =
@@ -402,12 +411,6 @@ router.get("/check-update", async (req, res) => {
       });
     }
 
-    // Latest store versions come from env (set when you release), never from
-    // code. Same number as the major of app.json "version" (32.0.0 → 32).
-    //   LATEST_ANDROID_VERSION=32  LATEST_IOS_VERSION=32
-    //   FORCE_UPDATE=true|false (or FORCE_UPDATE_ANDROID / FORCE_UPDATE_IOS)
-    //   PLAY_STORE_URL, APP_STORE_URL, UPDATE_TITLE, UPDATE_DESCRIPTION
-    // Unset → no update prompt.
     const envBool = (v, fallback) =>
       v === undefined
         ? fallback
@@ -447,7 +450,6 @@ router.get("/check-update", async (req, res) => {
       });
     }
 
-    // Accepts "32" or "32.0.0" (major is compared).
     const parsedCurrentVersion =
       parseInt(String(currentVersion || "").split(".")[0], 10) || 0;
     const latestVersionNum =
