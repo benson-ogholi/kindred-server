@@ -14,6 +14,7 @@ const {
   commentFallbacks,
   BOT_EMAIL_DOMAIN,
 } = require("./botRoster");
+const education = require("./botEducation");
 const {
   analyzeItem,
   personaFits,
@@ -262,40 +263,109 @@ async function generatePosts(count, settings) {
   const roster = fullRoster();
   const selected = shuffled(roster).slice(0, Math.min(count, roster.length));
 
-  const results = selected.map((bot) => ({
+  // Most automated posts are lessons (finance, wealth creation, leadership,
+  // health, relationships). BOT_EDUCATIVE_SHARE (0–1, default 1) leaves room
+  // for the old one-line banter if an admin wants some of it back.
+  const share = education.educativeShare();
+  const lessons = [];
+  const banter = [];
+  for (const bot of selected) {
+    (Math.random() < share ? lessons : banter).push(bot);
+  }
+
+  const results = [];
+
+  if (lessons.length) {
+    results.push(...(await generateLessons(lessons, settings)));
+  }
+
+  if (banter.length) {
+    const banterResults = banter.map((bot) => ({
+      bot,
+      text: pick(bot.fallbacks),
+      source: "fallback",
+      educative: false,
+    }));
+    const res = await aiText(settings, {
+      system:
+        "You write short, authentic Nigerian social media posts. You follow formatting instructions exactly.",
+      user: buildPrompt(banter),
+      temperature: 0.95,
+      maxTokens: 90 * banter.length + 100,
+    });
+    if (res.ok) {
+      parseNumbered(res.text, banter.length).forEach((text, i) => {
+        if (text) {
+          banterResults[i].text = text;
+          banterResults[i].source = res.provider;
+        }
+      });
+    } else {
+      console.log(
+        `[botEngine] generation unavailable (${res.reason}) — using fallback posts`
+      );
+    }
+    results.push(...banterResults);
+  }
+
+  return results;
+}
+
+/**
+ * Builds one structured lesson per bot. Each bot gets a category its persona
+ * can credibly teach; the AI writes the lesson as JSON, and anything
+ * missing, malformed or unsafe is replaced by a hand-written lesson from
+ * the library — so a provider outage still produces a full, useful post.
+ */
+async function generateLessons(bots, settings) {
+  const usedTitles = new Set();
+  const isUsed = (category) => (title) =>
+    usedTitles.has(title.toLowerCase()) ||
+    wasRecentlyPosted(education.lessonTitle(category, { title }));
+
+  const assignments = bots.map((bot) => ({
     bot,
-    text: pick(bot.fallbacks),
-    source: "fallback",
+    category: education.categoryForPersona(bot.persona),
   }));
 
   const res = await aiText(settings, {
     system:
-      "You write short, authentic Nigerian social media posts. You follow formatting instructions exactly.",
-    user: buildPrompt(selected),
-    temperature: 0.95,
-    maxTokens: 90 * selected.length + 100,
+      "You are an editor of short, accurate, practical educational posts for Nigerian families. You follow formatting instructions exactly and output valid JSON only.",
+    user: education.buildEducativePrompt(assignments),
+    temperature: 0.7,
+    maxTokens: 220 * assignments.length + 150,
   });
 
+  const parsed = res.ok
+    ? education.parseLessons(res.text, assignments.length)
+    : new Array(assignments.length).fill(null);
   if (!res.ok) {
     console.log(
-      `[botEngine] generation unavailable (${res.reason}) — using fallback posts`
+      `[botEngine] lesson generation unavailable (${res.reason}) — using the lesson library`
     );
-    return results;
+  } else {
+    console.log(
+      `[botEngine] ${res.provider} returned ${parsed.filter(Boolean).length}/${assignments.length} usable lessons`
+    );
   }
 
-  const parsed = parseNumbered(res.text, selected.length);
-  parsed.forEach((text, i) => {
-    if (text) {
-      results[i].text = text;
-      results[i].source = res.provider;
+  return assignments.map((a, i) => {
+    let lesson = parsed[i];
+    let source = res.ok ? res.provider : "fallback";
+    if (!lesson || isUsed(a.category)(lesson.title)) {
+      lesson = education.libraryLesson(a.category, isUsed(a.category));
+      source = "fallback";
     }
+    usedTitles.add(lesson.title.toLowerCase());
+    return {
+      bot: a.bot,
+      text: education.formatLesson(a.category, lesson),
+      title: education.lessonTitle(a.category, lesson),
+      category: a.category,
+      source,
+      educative: true,
+    };
   });
-  const used = parsed.filter(Boolean).length;
-  console.log(
-    `[botEngine] ${res.provider} returned ${used}/${selected.length} usable posts`
-  );
-
-  return results;
 }
 
 /* ──────────────────────────────── trends ──────────────────────────────── */
@@ -386,19 +456,38 @@ async function createBotPosts(count, idByEmail, family, rosterByEmail, settings)
     const authorId = idByEmail.get(item.bot.email);
     if (!authorId) continue;
     // Posts recycle their fallbacks the same way comments do.
-    if (wasRecentlyPosted(item.text)) continue;
-    rememberPostedText(item.text);
+    // A lesson is identified by its title; banter by its whole text.
+    const dedupeKey = item.educative ? item.title : item.text;
+    if (wasRecentlyPosted(dedupeKey)) continue;
+    rememberPostedText(dedupeKey);
+
+    const category = item.educative
+      ? education.CATEGORIES[item.category]
+      : null;
 
     await UnifiedContent.create({
       type: "news",
       family: family._id,
       author: authorId,
       visibility: "public",
-      body: humanizeTypos(item.text),
+      // Lessons are published exactly as written: deliberate typos belong
+      // in casual banter, not in a post people may act on.
+      title: item.educative ? item.title : undefined,
+      body: item.educative ? item.text : humanizeTypos(item.text),
       meta: {
         generatedByBot: true,
+        automated: true,
         botPersona: item.bot.persona,
         generationSource: item.source,
+        ...(item.educative
+          ? {
+              educative: true,
+              category: item.category,
+              categoryLabel: category.label,
+              attribution: education.ATTRIBUTION,
+              disclaimer: category.disclaimer,
+            }
+          : {}),
       },
     });
 

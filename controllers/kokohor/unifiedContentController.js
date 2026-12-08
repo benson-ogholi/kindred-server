@@ -168,7 +168,13 @@ exports.create = async (req, res) => {
       const allowed = UnifiedContent.TYPES.filter((t) => !UnifiedContent.SYSTEM_TYPES.includes(t));
       return res.status(400).json({ message: `Invalid type. Must be one of: ${allowed.join(", ")}` });
     }
-    if (!family) return res.status(400).json({ message: "family is required" });
+    if (!family) return res.status(400).json({ message: "Choose a family to post to." });
+    if (!mongoose.isValidObjectId(family)) {
+      return res.status(400).json({ message: "That family id isn't valid." });
+    }
+    if (!UnifiedContent.schema.path("visibility").enumValues.includes(visibility)) {
+      return res.status(400).json({ message: `Unknown visibility "${visibility}".` });
+    }
 
     if (type === "family_post" && !UnifiedContent.FAMILY_POST_CONTENT_TYPES.includes(meta.contentType)) {
       return res.status(400).json({
@@ -177,7 +183,43 @@ exports.create = async (req, res) => {
     }
 
     const member = await isFamilyMember(req.user._id, family);
-    if (!member) return res.status(403).json({ message: "Not a member of this family" });
+    if (!member) {
+      return res.status(403).json({ code: "NOT_A_MEMBER", message: "You're not a member of this family." });
+    }
+
+    // FAMILY GROUP — a post shared with several families at once.
+    // The author must belong to every family it is shared with (this was
+    // never checked: any family id could be targeted), ids must be real ids
+    // (a bad one surfaced as a bare 500), and at least one other family has
+    // to be chosen (otherwise it is just a family post).
+    let groupIds = [];
+    if (visibility === "family_group") {
+      const raw = Array.isArray(familyGroupIdsInput) ? familyGroupIdsInput : [];
+      const others = [...new Set(raw.map((id) => String(id?._id || id)))].filter((id) => id !== String(family));
+      const bad = others.find((id) => !mongoose.isValidObjectId(id));
+      if (bad) return res.status(400).json({ message: "One of the selected families isn't valid." });
+      if (!others.length) {
+        return res.status(400).json({
+          code: "GROUP_NEEDS_FAMILIES",
+          message: "Choose at least one other family to share this post with, or post it to one family only.",
+        });
+      }
+      const Family = require("../../models/kokohor/Family");
+      const targets = await Family.find({ _id: { $in: others } }).select("familyName owner members status").lean();
+      const uid = String(req.user._id);
+      const asIds = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(String);
+      for (const id of others) {
+        const fam = targets.find((t) => String(t._id) === id);
+        if (!fam) return res.status(404).json({ message: "One of the selected families no longer exists." });
+        if (![...asIds(fam.owner), ...asIds(fam.members)].includes(uid)) {
+          return res.status(403).json({
+            code: "NOT_A_MEMBER",
+            message: `You're not a member of ${fam.familyName || "one of the selected families"}, so you can't share this post there.`,
+          });
+        }
+      }
+      groupIds = [String(family), ...others];
+    }
 
     console.log("[POST_SERVER] incoming create request:", {
       type,
@@ -223,7 +265,7 @@ exports.create = async (req, res) => {
       family,
       author: req.user._id,
       visibility,
-      familyGroupIds: normalizeFamilyGroupIds({ visibility, family, familyGroupIds: familyGroupIdsInput }),
+      familyGroupIds: groupIds,
       mentions: Array.isArray(mentionsInput) ? mentionsInput : [],
       title,
       body,
@@ -275,12 +317,19 @@ exports.create = async (req, res) => {
     // above; a push/in-app notification per message would spam every family
     // member on every keystroke-send, so "message" is deliberately excluded.
     if (type !== "message") {
-      await createFamilyNotifications(family, req.user._id, {
-        type: typeToNotificationType(type),
-        title: `New ${type.replace("_", " ")}`,
-        message: title || body || `A new ${type} was posted`,
-        relatedId: content._id,
-      }).catch((e) => console.error("[unifiedContent] notification failed:", e.message));
+      // Every family the post was shared with is told about it (only the
+      // first one used to be).
+      const notifyFamilies = groupIds.length ? groupIds : [family];
+      await Promise.all(
+        notifyFamilies.map((fid) =>
+          createFamilyNotifications(fid, req.user._id, {
+            type: typeToNotificationType(type),
+            title: `New ${type.replace("_", " ")}`,
+            message: title || body || `A new ${type} was posted`,
+            relatedId: content._id,
+          }).catch((e) => console.error("[unifiedContent] notification failed:", e.message))
+        )
+      );
     }
 
     if (content.mentions?.length) {
@@ -327,9 +376,20 @@ exports.create = async (req, res) => {
         console.error("[unifiedContent.create] duplicate lookup failed:", lookupErr);
       }
     }
-    console.error("[POST_SERVER] create failed:", err);
     console.error("[unifiedContent.create]", err);
-    res.status(500).json({ message: "Failed to create content" });
+    // Bad input is the caller's to fix: say what was wrong instead of a
+    // blanket "Failed to create content".
+    if (err?.name === "ValidationError") {
+      const first = Object.values(err.errors || {})[0];
+      return res.status(400).json({ message: first?.message || "Some of the post's details aren't valid." });
+    }
+    if (err?.name === "CastError") {
+      return res.status(400).json({ message: `The value for "${err.path}" isn't valid.` });
+    }
+    if (/Backblaze/i.test(err?.message || "")) {
+      return res.status(502).json({ message: "Couldn't upload the attached files. Please try again." });
+    }
+    res.status(500).json({ message: "We couldn't publish that post. Please try again." });
   }
 };
 

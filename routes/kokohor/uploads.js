@@ -1,7 +1,7 @@
 const express = require("express");
 const multer = require("multer");
 const { protect } = require("../../middlewares/kokohor/authMiddleware");
-const { uploadToBackblaze } = require("../../utils/uploadToBackblaze");
+const { uploadToBackblaze, getDirectUploadTarget } = require("../../utils/uploadToBackblaze");
 
 /**
  * POST /api/v1/uploads
@@ -23,7 +23,12 @@ const { uploadToBackblaze } = require("../../utils/uploadToBackblaze");
  * allowed types.
  */
 const router = express.Router();
-const MAX_BYTES = 15 * 1024 * 1024;
+// This route buffers the file in memory, so it keeps a ceiling (UPLOAD_MAX_MB,
+// default 200). It is the fallback path: the app sends files of any size
+// straight to storage through POST /uploads/direct below.
+const MAX_MB = Number(process.env.UPLOAD_MAX_MB) || 200;
+const MAX_BYTES = MAX_MB * 1024 * 1024;
+const TOO_LARGE = `That file is larger than ${MAX_MB} MB, which is the most this upload path can take. Update the app to upload files of any size.`;
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_BYTES } });
 
@@ -31,8 +36,49 @@ const ALLOWED = {
   image: /^image\/(jpe?g|png|webp|heic|heif|gif)$/i,
   audio: /^audio\//i,
   video: /^video\//i,
+  // Documents: anything except things a browser would execute if the public
+  // link were opened (the bucket serves files with their stored type).
+  document: /^(?!text\/html|application\/xhtml|image\/svg|application\/javascript|text\/javascript)[\w.+-]+\/[\w.+-]+$/i,
 };
-const FOLDER = { image: "feed/uploads/images", audio: "feed/uploads/audio", video: "feed/uploads/video" };
+const FOLDER = {
+  image: "feed/uploads/images",
+  audio: "feed/uploads/audio",
+  video: "feed/uploads/video",
+  document: "feed/uploads/documents",
+};
+const KINDS = Object.keys(FOLDER);
+// Where a file is filed in the bucket, by the feature it belongs to.
+const SCOPES = { feed: "feed/uploads", notes: "notes", "safety-net": "safety-nets", content: "family-content" };
+
+/**
+ * POST /api/v1/uploads/direct  { fileName, mimeType, kind, scope?, size? }
+ *   200 { uploadUrl, method, headers, publicUrl, maxBytes }
+ *
+ * No file passes through this server: the app uploads the bytes to
+ * `uploadUrl` itself (streamed from disk, with progress) and then saves
+ * `publicUrl` on the note / vault / post. No size cap of ours applies.
+ */
+const B2_SINGLE_FILE_MAX = 5 * 1000 * 1000 * 1000; // Backblaze's limit for one request
+router.post("/direct", protect, async (req, res) => {
+  try {
+    const kind = KINDS.includes(req.body?.kind) ? req.body.kind : "document";
+    const mimeType = String(req.body?.mimeType || "application/octet-stream").toLowerCase();
+    if (!ALLOWED[kind].test(mimeType)) {
+      return res.status(400).json({ message: `That file type (${mimeType}) isn't supported for ${kind} uploads.` });
+    }
+    const size = Number(req.body?.size) || 0;
+    if (size > B2_SINGLE_FILE_MAX) {
+      return res.status(413).json({ message: "That file is larger than 5 GB, the most our storage accepts for a single file." });
+    }
+    const base = SCOPES[req.body?.scope] || SCOPES.feed;
+    const folder = `${base}/${kind}s/${req.user._id}`;
+    const target = await getDirectUploadTarget(String(req.body?.fileName || kind), folder, mimeType);
+    return res.status(200).json({ ...target, maxBytes: B2_SINGLE_FILE_MAX });
+  } catch (err) {
+    console.error("[uploads/direct] failed:", err.message);
+    return res.status(502).json({ message: "Storage isn't reachable right now. Please try again in a moment." });
+  }
+});
 
 // Sniff the type from the first bytes when the client didn't say.
 function sniffMime(buf) {
@@ -66,13 +112,13 @@ router.post(
     upload.single("file")(req, res, (err) => {
       if (!err) return next();
       const message =
-        err.code === "LIMIT_FILE_SIZE" ? "File is too large (max 15 MB)." : `Upload failed: ${err.message}`;
-      return res.status(400).json({ message });
+        err.code === "LIMIT_FILE_SIZE" ? TOO_LARGE : `Upload failed: ${err.message}`;
+      return res.status(err.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({ message });
     });
   },
   async (req, res) => {
     try {
-      const kind = ["image", "audio", "video"].includes(req.body?.kind) ? req.body.kind : "image";
+      const kind = KINDS.includes(req.body?.kind) ? req.body.kind : "image";
 
       let buffer;
       let mimeType = String(req.body?.mimeType || "");
@@ -92,11 +138,11 @@ router.post(
         return res.status(400).json({ message: "No file received." });
       }
       if (buffer.length > MAX_BYTES) {
-        return res.status(400).json({ message: "File is too large (max 15 MB)." });
+        return res.status(413).json({ message: TOO_LARGE });
       }
 
       const sniffed = sniffMime(buffer);
-      if (!mimeType || mimeType === "application/octet-stream") mimeType = sniffed;
+      if (!mimeType || mimeType === "application/octet-stream") mimeType = sniffed || mimeType;
       if (!ALLOWED[kind].test(mimeType || "")) {
         return res.status(400).json({ message: `That file type isn't supported for ${kind} uploads.` });
       }

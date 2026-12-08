@@ -789,6 +789,46 @@ router.patch("/push-token", protect, async (req, res) => {
   }
 });
 
+/**
+ * Registers this device's PushKit (VoIP) token, which is what lets an iPhone
+ * ring for an incoming call while the app is closed or the phone is locked.
+ *
+ * This replaces the old POST /voip-token in routes/kokohor/user.js, which
+ * was never mounted (the app's request always 404'd) and trusted a `userId`
+ * from the body instead of the signed-in user.
+ */
+router.post("/voip-token", protect, async (req, res) => {
+  try {
+    const token = String(req.body.voipPushToken || "").trim();
+    const type = String(req.body.type || "APNS_VOIP");
+    const voipEnabled = require("../../services/kokohor/voipPush").isConfigured();
+    // Only APNs VoIP tokens are stored: Android rings through its own
+    // high-priority data push and does not need one.
+    if (type !== "APNS_VOIP") {
+      return res.json({ success: true, stored: false, voipEnabled });
+    }
+    if (!/^[0-9a-fA-F]{32,200}$/.test(token)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "A valid voipPushToken is required" });
+    }
+    // One device, one account: a token left on a previous account would
+    // ring that account's calls on this phone.
+    await User.updateMany(
+      { voipPushToken: token, _id: { $ne: req.user._id } },
+      { $unset: { voipPushToken: "" } }
+    );
+    await User.updateOne(
+      { _id: req.user._id },
+      { $set: { voipPushToken: token, pushPlatform: "ios" } }
+    );
+    res.json({ success: true, stored: true, voipEnabled });
+  } catch (error) {
+    console.error("🔥 [POST /voip-token] Error:", error);
+    res.status(500).json({ success: false, message: "Could not save the call token" });
+  }
+});
+
 // ==========================================
 // 📌 PIN / UNPIN CHATS (max 3)
 // ==========================================

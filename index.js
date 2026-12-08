@@ -165,8 +165,12 @@ app.use((req, res, next) => {
   next();
 });
 app.use(cors());
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ limit: "50mb", extended: true }));
+// Large files do not travel in request bodies any more (the app uploads
+// them straight to storage, see routes/kokohor/uploads.js). This limit only
+// has to cover the base64 fallback path; base64 adds ~37%.
+const BODY_LIMIT = `${Math.ceil((Number(process.env.UPLOAD_MAX_MB) || 200) * 1.4)}mb`;
+app.use(express.json({ limit: BODY_LIMIT }));
+app.use(express.urlencoded({ limit: BODY_LIMIT, extended: true }));
 
 app.use("/api/v1/auth", authRoutes);
 app.use("/api/v1/families", familiesRoutes);
@@ -181,6 +185,7 @@ app.use("/api/v1/families", familiesRoutes);
 app.use("/api/v1/feed", unifiedContentRoutes);
 app.use("/api/v1/status", statusRoutes);
 app.use("/api/v1/calls", require("./routes/kokohor/callConfig"));
+app.use("/api/v1/referrals", require("./routes/kokohor/referrals"));
 // Single-file uploads to Backblaze -> { url } (photos / voice notes for posts)
 app.use("/api/v1/uploads", require("./routes/kokohor/uploads"));
 app.use("/api/v1/connections", require("./routes/kokohor/connections"));
@@ -269,6 +274,9 @@ const activeCalls = new Map();
 
 const userRoom = (id) => `user:${id}`;
 const callRoom = (roomId) => `call:${roomId}`;
+// How long the receiving app has to confirm it is ringing before the call
+// is delivered by push instead.
+const RING_ACK_MS = 2500;
 
 /**
  * Whether a user currently has at least one live socket connected.
@@ -1542,6 +1550,9 @@ io.on("connection", (socket) => {
         callerName: "Someone",
         callType,
         callKey: String(sentAt), // unique per call attempt
+        // Stable id for this ring: the socket event and the push carry the
+        // same one, so a phone that receives both shows a single call.
+        eventId: require("crypto").randomUUID(),
       };
       activeCalls.set(roomId, call);
     }
@@ -1600,6 +1611,28 @@ io.on("connection", (socket) => {
 
     if (!isCaller) {
       clearRingTimer(roomId);
+      // The callee only ever joins the room after answering, so joining IS
+      // the answer. The separate "kookohor-accept-call" is lost whenever the
+      // phone answers before its socket is up (app opened from the call
+      // notification / CallKit while closed): the callee then joined a call
+      // the server still considered unanswered, the caller never got
+      // "call-accepted", and it kept ringing until the timeout hung up.
+      if (
+        call &&
+        !call.answered &&
+        (!authed || authed === String(call.receiverId))
+      ) {
+        call.answered = true;
+        call.answerTime = Date.now();
+        if (call.receiverId && call.receiverId !== "room-participant") {
+          sendCallPush(call.receiverId, { type: "call_cancelled", roomId }, 60000);
+        }
+        io.to([
+          callRoom(roomId),
+          userRoom(call.callerId),
+          userRoom(call.receiverId),
+        ]).emit("call-accepted", { roomId, callKey: call.callKey });
+      }
       markBusy.catch((e) => console.error("[join] isOncall failed:", e));
       return; // callee doesn't need names/pictures
     }
@@ -1629,31 +1662,57 @@ io.on("connection", (socket) => {
         isCaller: false,
         callType,
         sentAt, // doubles as the unique call key on the client
+        eventId: call.eventId,
       });
 
-      // Push is a FALLBACK only — when the receiver has no live socket we
-      // can't ring them in-app, so FCM wakes the device. With a live socket
-      // the app rings itself (full-screen ringer in the foreground, its own
-      // call notification in the background), and an extra push here is what
-      // made calls read as a plain notification banner with a second
-      // ringtone playing over the in-app one.
-      if (hasLiveSocket(receiverId)) {
-        console.log(
-          `🔕 [call] Skipping FCM call push for ${receiverId} — live socket, app rings in-app.`,
-        );
+      const pushPayload = {
+        type: "incoming_call",
+        roomId,
+        eventId: call.eventId,
+        callerId,
+        receiverId,
+        callerName: call.callerName,
+        callerProfilePicture: callerUser?.profilePicture || "",
+        receiverName: displayName(receiverUser),
+        receiverProfilePicture: receiverUser?.profilePicture || "",
+        callType,
+        sentAt,
+      };
+      const ringByPush = (why) => {
+        const c = activeCalls.get(roomId);
+        if (!c || c !== call || c.answered || c.pushSent) return;
+        c.pushSent = true;
+        console.log(`🔔 [call] ringing ${receiverId} by push (${why})`);
+        sendCallPush(receiverId, pushPayload);
+      };
+
+      // Push is the FALLBACK, the socket is the fast path — but "has a live
+      // socket" is not the same as "is ringing". A phone that was put in
+      // the background keeps its socket for up to a minute while the OS has
+      // already suspended the app (always on iOS, often on Android), so the
+      // old rule — skip the push whenever a socket exists — left those
+      // phones completely silent: no in-app ring, no push.
+      //
+      // Now the app confirms that it is actually ringing
+      // ("kookohor-call-ringing"). No confirmation within RING_ACK_MS means
+      // nobody is listening on that socket, and the push goes out.
+      const receiverSockets = await io
+        .in(userRoom(receiverId))
+        .fetchSockets()
+        .catch(() => []);
+      if (!receiverSockets.length) {
+        ringByPush("no live socket");
+      } else if (receiverSockets.some((s) => s.data?.ringAck)) {
+        setTimeout(() => {
+          const c = activeCalls.get(roomId);
+          if (c === call && !c.ringAcked) ringByPush("app did not confirm ringing");
+        }, RING_ACK_MS);
       } else {
-        sendCallPush(receiverId, {
-          type: "incoming_call",
-          roomId,
-          callerId,
-          receiverId,
-          callerName: call.callerName,
-          callerProfilePicture: callerUser?.profilePicture || "",
-          receiverName: displayName(receiverUser),
-          receiverProfilePicture: receiverUser?.profilePicture || "",
-          callType,
-          sentAt,
-        });
+        // An older app build that cannot confirm: keep the previous
+        // behaviour for it (it rings itself, a push would ring twice).
+        console.log(
+          `🔕 [call] ${receiverId} has a live socket on an older app — no push.`,
+        );
       }
 
       clearRingTimer(roomId);
@@ -1697,6 +1756,21 @@ io.on("connection", (socket) => {
       .to(callRoom(roomId))
       .emit("kookohor-peer-rejoined", { roomId, socketId: socket.id });
     reply({ ok: true, answered: !!info.answered, callKey: info.callKey });
+  });
+
+  // The app says it can confirm ringing (sent once per connection).
+  socket.on("kokohor-client-caps", (caps = {}) => {
+    socket.data.ringAck = !!caps.ringAck;
+  });
+
+  // The app is really ringing for this call (in-app ringer, the Android
+  // call notification, or CallKit on iOS) — no fallback push needed.
+  socket.on("kookohor-call-ringing", ({ roomId } = {}) => {
+    const info = roomId ? activeCalls.get(roomId) : null;
+    if (!info) return;
+    const me = socket.data?.kokohorUserId;
+    if (me && me !== String(info.receiverId)) return;
+    info.ringAcked = true;
   });
 
   // Lightweight "is this call still on?" check (e.g. an incoming call that
@@ -2239,6 +2313,24 @@ mongoose
   .catch((err) => console.error("🔴 [Server] MongoDB Connection Error:", err));
 
 const PORT = process.env.PORT || 5000;
+// Last-resort error handler: without it an oversized body or a multer
+// error reached the app as an HTML page, which it could only show as
+// "Something went wrong".
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err?.type === "entity.too.large" || err?.code === "LIMIT_FILE_SIZE") {
+    return res.status(413).json({ message: "That upload is too large for this request. Please try again." });
+  }
+  if (err?.type === "entity.parse.failed") {
+    return res.status(400).json({ message: "The request couldn't be read. Please try again." });
+  }
+  if (err?.name === "MulterError") {
+    return res.status(400).json({ message: `Upload failed: ${err.message}` });
+  }
+  console.error("[unhandled]", req.method, req.originalUrl, err?.message || err);
+  res.status(err?.status || 500).json({ message: "Something went wrong on our side. Please try again." });
+});
+
 server.listen(PORT, () => {
   console.log(`🚀 [Server] Kindred Auth Server running on port ${PORT}`);
 });

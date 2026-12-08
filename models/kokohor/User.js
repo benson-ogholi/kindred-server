@@ -148,6 +148,16 @@ const userSchema = new mongoose.Schema(
       default: "user",
     },
 
+    /* 🎁 REFERRALS (utils/kokohor/referrals.js) */
+    // This user's own shareable code. Created on first use; sparse + unique.
+    referralCode: { type: String, default: undefined, unique: true, sparse: true },
+    // Who referred this user (set once, never changed).
+    referredBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null, index: true },
+    referredAt: { type: Date, default: null },
+    // Devices this account has used; blocks redeeming your own code on a
+    // second account from the same phone.
+    deviceIds: { type: [String], default: [], select: false },
+
     /* 📲 REAL-TIME & NOTIFICATIONS */
     expoPushToken: {
       type: String,

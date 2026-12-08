@@ -40,6 +40,7 @@ const FamilyContentSchema = new mongoose.Schema(
         "Language Lesson",
         "King",
         "Patriarch",
+        "Hero",
         "Resolution",
         "Suggestion Box",
         "My Village",

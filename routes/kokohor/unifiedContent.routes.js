@@ -12,10 +12,11 @@ const controller = require("../../controllers/kokohor/unifiedContentController")
 // (instead of a pre-uploaded URL) keep working unchanged against this
 // unified endpoint. A JSON request is untouched: multer only engages for
 // an actual multipart/form-data body.
-const MAX_IMAGES = 5;
+const MAX_IMAGES = 30;
+const MAX_MB = Number(process.env.UPLOAD_MAX_MB) || 200;
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 }, // 15 MB per file
+  limits: { fileSize: MAX_MB * 1024 * 1024 },
 });
 const multerFields = upload.fields([
   { name: "images", maxCount: MAX_IMAGES },
@@ -29,7 +30,7 @@ const uploadContentMedia = (req, res, next) =>
     if (err instanceof multer.MulterError) {
       const message =
         err.code === "LIMIT_FILE_SIZE"
-          ? "One of the files is too large (max 15 MB)."
+          ? `One of the files is too large (max ${MAX_MB} MB on this upload path).`
           : err.code === "LIMIT_UNEXPECTED_FILE" || err.code === "LIMIT_FILE_COUNT"
           ? `You can attach up to ${MAX_IMAGES} photos.`
           : `Upload failed: ${err.message}`;
@@ -52,8 +53,9 @@ const RIGHT_BY_TYPE = {
 };
 
 const requireRightForBody = (req, res, next) => {
-  const right = RIGHT_BY_TYPE[req.body.type];
+  const right = RIGHT_BY_TYPE[req.body?.type];
   if (!right) return next();
+  if (!req.body.family) return res.status(400).json({ message: "Choose a family to post to." });
   // requireFamilyRight reads familyId from params or req.body.familyId;
   // the unified payload uses `family`, so bridge it.
   req.body.familyId = req.body.family;

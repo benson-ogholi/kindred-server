@@ -1,5 +1,6 @@
 const { Expo } = require("expo-server-sdk");
 const User = require("../../models/kokohor/User");
+const voipPush = require("./voipPush");
 
 const expo = new Expo();
 
@@ -78,8 +79,36 @@ async function sendToUser(userId, { title, body, data = {}, priority = "high", c
  * still requires a real token and skips cleanly if there is none.
  */
 async function sendCallRingingPush(userId, data = {}, ttlSeconds = 40) {
-  const user = await User.findById(userId).select("expoPushToken pushPlatform").lean();
-  if (!user?.expoPushToken || !Expo.isExpoPushToken(user.expoPushToken)) return;
+  const user = await User.findById(userId)
+    .select("expoPushToken pushPlatform voipPushToken")
+    .lean();
+  if (!user) return;
+
+  // iOS, real ringing: a VoIP push is the only thing iOS delivers to a
+  // closed or locked app, and the app turns it into the CallKit call screen
+  // (accept / decline, lock screen, ringtone). Used whenever the device has
+  // registered a VoIP token and the APNs key is configured; otherwise this
+  // falls through to the visible alert below.
+  if (
+    data.type === "incoming_call" &&
+    user.voipPushToken &&
+    voipPush.isConfigured()
+  ) {
+    const result = await voipPush.sendIncomingCallVoip(
+      user.voipPushToken,
+      data,
+      ttlSeconds
+    );
+    if (result.ok) return { status: "ok", via: "voip" };
+    if (result.invalidToken) {
+      await User.updateOne(
+        { _id: userId, voipPushToken: user.voipPushToken },
+        { $unset: { voipPushToken: "" } }
+      ).catch(() => {});
+    }
+  }
+
+  if (!user.expoPushToken || !Expo.isExpoPushToken(user.expoPushToken)) return;
 
   const strData = {};
   Object.entries(data).forEach(([k, v]) => (strData[k] = String(v ?? "")));

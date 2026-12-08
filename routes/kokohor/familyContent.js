@@ -55,7 +55,7 @@ const activityTextFor = (content) => {
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 50 * 1024 * 1024,  // 50MB per file binary
+    fileSize: (Number(process.env.UPLOAD_MAX_MB) || 200) * 1024 * 1024, // buffered in memory, see UPLOAD_MAX_MB
     fieldSize: 20 * 1024 * 1024, // 20MB for large text strings (e.g., descriptions, base64)
   },
 });
@@ -221,6 +221,9 @@ router.post(
           message: "familyId and contentType are required",
         });
       }
+      if (!FamilyContent.schema.path("contentType").enumValues.includes(contentType)) {
+        return res.status(400).json({ message: `Unknown content type "${contentType}"` });
+      }
       if (!(await isFamilyMember(req.user._id, familyId))) {
         return res.status(403).json({ message: "Not a member of this family" });
       }
@@ -346,9 +349,20 @@ router.get("/family/:familyId/:type", protect, async (req, res) => {
       return res.status(403).json({ message: "Not a member of this family" });
     }
 
+    // A module can list several content types ("Our Village & Traditions"
+    // = "My Village,Village Tradition"); the app sends them comma-separated.
+    const allowedTypes = FamilyContent.schema.path("contentType").enumValues;
+    const types = String(type || "")
+      .split(",")
+      .map((t) => t.trim())
+      .filter((t) => allowedTypes.includes(t));
+    if (!types.length) {
+      return res.status(400).json({ message: "Unknown content type" });
+    }
+
     const contents = await FamilyContent.find({
       familyId,
-      contentType: type,
+      contentType: { $in: types },
       $or: [
         // Family-wide (legacy + current)
         { "metadata.visibility": { $in: ["family", "public"] } },
@@ -409,7 +423,7 @@ router.put(
   "/:id",
   protect,
   upload.fields([
-    { name: "images", maxCount: 5 },
+    { name: "images", maxCount: 50 },
     { name: "voiceNote", maxCount: 1 },
   ]),
   async (req, res) => {

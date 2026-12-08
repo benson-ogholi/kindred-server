@@ -62,6 +62,7 @@ const FAMILY_POST_CONTENT_TYPES = [
   "Language Lesson",
   "King",
   "Patriarch",
+  "Hero",
   "Resolution",
   "Suggestion Box",
   "My Village",

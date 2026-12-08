@@ -54,6 +54,7 @@ router.get("/master-stats",  protectAdmin, async (req, res) => {
       "Language Lesson": 0,
       King: 0,
       Patriarch: 0,
+      Hero: 0,
       Resolution: 0,
       "My Village": 0,
       "Suggestion Box": 0,

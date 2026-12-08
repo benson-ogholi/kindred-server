@@ -41,6 +41,10 @@ const FamilyMemberSchema = new mongoose.Schema(
       default: "active",
     },
     restrictionReason: { type: String },
+    // True once an owner/admin has saved this member's rights. Until then
+    // the all-false template above is not treated as a restriction — see
+    // effectiveRights() in middlewares/kokohor/familyAccess.js.
+    rightsCustomized: { type: Boolean },
   },
   { timestamps: true }
 );

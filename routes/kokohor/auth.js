@@ -123,8 +123,29 @@ router.post("/register", async (req, res) => {
     });
     await user.save();
 
+    // Optional referral code sent with the sign-up form. A bad or
+    // ineligible code never blocks registration; the reason is returned so
+    // the app can tell the user.
+    let referral = null;
+    if (req.body.referralCode) {
+      try {
+        const { claimReferral } = require("../../utils/kokohor/referrals");
+        const { referrer } = await claimReferral({
+          user,
+          code: req.body.referralCode,
+          source: req.body.referralSource === "link" ? "link" : "signup",
+          deviceId: req.headers["x-device-id"] || req.body.deviceId,
+          platform: req.body.platform,
+        });
+        referral = { applied: true, referrerName: referrer.firstName || "" };
+      } catch (refErr) {
+        referral = { applied: false, code: refErr.code, message: refErr.message };
+      }
+    }
+
     const token = generateToken(user._id);
     const responsePayload = {
+      referral,
       message: "Registration successful",
       isVerified: true,
       token,

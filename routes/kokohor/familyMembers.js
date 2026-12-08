@@ -6,6 +6,7 @@ const User = require("../../models/kokohor/User");
 const Family = require("../../models/kokohor/Family");
 const UnifiedIds = require("../../models/kokohor/UnifiedIds");
 const crypto = require("crypto");
+const { effectiveRights } = require("../../middlewares/kokohor/familyAccess");
 
 // Default rights template
 const defaultRights = {
@@ -81,13 +82,9 @@ router.post("/get-members", protect, async (req, res) => {
         }
 
         // Merge rights safely
-        const memberRights = {};
-        for (const key of Object.keys(defaultRights)) {
-          memberRights[key] = isOwner
-            ? true // owner has all rights
-            : m.rights?.get(key) ?? defaultRights[key];
-        }
-        if (isOwner) memberRights.isModerator = true; // owner always moderator
+        // What actually applies (the same rule the posting check uses), so
+        // the switches in "Manage member" show the truth.
+        const memberRights = effectiveRights(m, { isOwner });
 
         return {
           _id: m._id,
@@ -162,6 +159,12 @@ router.put("/update-member", protect, async (req, res) => {
     if (status) member.status = status;
 
     if (rights) {
+      // Start from what currently applies, so saving one switch doesn't
+      // silently turn every other permission off.
+      if (!member.rightsCustomized) {
+        for (const [key, value] of Object.entries(effectiveRights(member))) member.rights.set(key, value);
+      }
+      member.rightsCustomized = true;
       for (const [key, value] of Object.entries(rights)) {
         if (defaultRights.hasOwnProperty(key)) {
           // assign only booleans and valid keys

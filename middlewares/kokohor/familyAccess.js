@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const Family = require("../../models/kokohor/Family");
 const FamilyMember = require("../../models/kokohor/FamilyMember");
 
@@ -55,6 +56,74 @@ const requireFamilyMember = (familyIdParam = "familyId") => async (req, res, nex
 };
 
 /**
+ * What a member of a family may do when nobody has restricted them.
+ *
+ * Membership itself lives in Family.members. A FamilyMember document only
+ * exists for people an owner has opened in "Manage member" — and it is
+ * created with every right set to `false`. The rights check used to read
+ * that literally, so:
+ *   - a member with no FamilyMember document was told "Not an active member
+ *     of this family", and
+ *   - a member with an untouched (all-false) document was told
+ *     "Missing required right: canPostNews".
+ * Either way only owners could publish News (or polls, suggestions and
+ * donations) — while Tasks, which have no right attached, worked for all.
+ *
+ * Everyday rights are therefore ON by default and only OFF when an owner
+ * deliberately restricted that member; management rights stay OFF by default.
+ */
+const DEFAULT_MEMBER_RIGHTS = {
+  canPostNews: true,
+  canCreatePolls: true,
+  canPostSuggestions: true,
+  canParticipateInPolls: true,
+  canMakeDonations: true,
+  canCommentInteract: true,
+  canInvite: false,
+  canManageMembers: false,
+  canDeleteAnyContent: false,
+  isAdmin: false,
+  isModerator: false,
+};
+const EVERYDAY_RIGHTS = Object.keys(DEFAULT_MEMBER_RIGHTS).filter((k) => DEFAULT_MEMBER_RIGHTS[k]);
+
+/**
+ * Has an owner actually set this member's rights? New documents say so with
+ * `rightsCustomized`. Older ones are judged by their content: every everyday
+ * right still `false` is the untouched template, not a decision.
+ */
+function rightsWereCustomized(member) {
+  if (!member) return false;
+  if (member.rightsCustomized === true) return true;
+  if (member.rightsCustomized === false) return false;
+  if (member.restrictionReason && String(member.restrictionReason).trim()) return true;
+  const get = (k) => (member.rights?.get ? member.rights.get(k) : member.rights?.[k]);
+  return EVERYDAY_RIGHTS.some((k) => get(k) === true);
+}
+
+/** The rights that really apply to a member (owner → everything). */
+function effectiveRights(member, { isOwner = false } = {}) {
+  const out = {};
+  const customized = rightsWereCustomized(member);
+  const get = (k) => (member?.rights?.get ? member.rights.get(k) : member?.rights?.[k]);
+  for (const key of Object.keys(DEFAULT_MEMBER_RIGHTS)) {
+    if (isOwner) out[key] = true;
+    else if (customized || !DEFAULT_MEMBER_RIGHTS[key]) out[key] = get(key) ?? DEFAULT_MEMBER_RIGHTS[key];
+    else out[key] = true;
+  }
+  return out;
+}
+
+const RIGHT_LABELS = {
+  canPostNews: "post news",
+  canCreatePolls: "create polls",
+  canPostSuggestions: "post suggestions",
+  canMakeDonations: "start donations",
+  canParticipateInPolls: "vote in polls",
+  canCommentInteract: "comment",
+};
+
+/**
  * Middleware factory: requires the specific FamilyMember.rights[rightKey]
  * (or ownership, which implicitly has every right) before continuing.
  * Reads familyId from req.params[familyIdParam] or, failing that, from
@@ -67,21 +136,36 @@ const requireFamilyRight = (rightKey, familyIdParam = "familyId") => async (req,
       return res.status(400).json({ message: "familyId is required" });
     }
 
-    const family = await Family.findById(familyId).select("owner").lean();
+    if (!mongoose.isValidObjectId(familyId)) {
+      return res.status(400).json({ message: "That family id isn't valid." });
+    }
+    const family = await Family.findById(familyId).select("owner members suspendedMembers familyName").lean();
     if (!family) return res.status(404).json({ message: "Family not found" });
 
     const uid = req.user._id.toString();
     const isOwner = toIdArray(family.owner).map((id) => id.toString()).includes(uid);
     if (isOwner) return next(); // owners have every right implicitly
 
+    // Membership is Family.members — NOT the existence of a FamilyMember row.
+    const isMember = toIdArray(family.members).map((id) => id.toString()).includes(uid);
+    if (!isMember) {
+      return res.status(403).json({ code: "NOT_A_MEMBER", message: `You're not a member of ${family.familyName || "this family"}.` });
+    }
+    const suspended = toIdArray(family.suspendedMembers).map((id) => id.toString()).includes(uid);
     const member = await getMembership(req.user._id, familyId);
-    if (!member || member.status !== "active") {
-      return res.status(403).json({ message: "Not an active member of this family" });
+    if (suspended || (member && member.status !== "active")) {
+      return res.status(403).json({
+        code: "MEMBER_SUSPENDED",
+        message: `Your membership of ${family.familyName || "this family"} is suspended, so you can't post there.`,
+      });
     }
 
-    const hasRight = member.rights?.get?.(rightKey) ?? false;
-    if (!hasRight) {
-      return res.status(403).json({ message: `Missing required right: ${rightKey}` });
+    if (!effectiveRights(member)[rightKey]) {
+      return res.status(403).json({
+        code: "RIGHT_RESTRICTED",
+        right: rightKey,
+        message: `An admin of ${family.familyName || "this family"} has turned off your permission to ${RIGHT_LABELS[rightKey] || rightKey}.`,
+      });
     }
     next();
   } catch (err) {
@@ -172,6 +256,8 @@ module.exports = {
   getMembership,
   requireFamilyMember,
   requireFamilyRight,
+  effectiveRights,
+  DEFAULT_MEMBER_RIGHTS,
   canViewContent,
   visibilityFilterForFamilies,
   getUserFamilyIds,

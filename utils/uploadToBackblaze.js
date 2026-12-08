@@ -70,6 +70,13 @@ const EXT_BY_TYPE = {
   "audio/mpeg": ".mp3",
   "audio/aac": ".aac",
   "video/mp4": ".mp4",
+  "video/quicktime": ".mov",
+  "audio/wav": ".wav",
+  "audio/x-wav": ".wav",
+  "audio/ogg": ".ogg",
+  "application/pdf": ".pdf",
+  "application/zip": ".zip",
+  "text/plain": ".txt",
 };
 
 function uniqueFileName(folder, originalName, contentType) {
@@ -119,6 +126,49 @@ async function uploadToBackblaze(fileBuffer, originalName, folder = "uploads", c
   }
 }
 
+/**
+ * Direct upload: hands the app a one-file upload slot so it can send the
+ * bytes straight to Backblaze instead of through this server.
+ *
+ * Why: everything used to be buffered in this process (multer memory
+ * storage, or base64 inside a JSON body), which is what forced the 15 MB /
+ * 50 MB caps — a single large video would exhaust the dyno's memory. Going
+ * direct, the only ceiling is Backblaze's own 5 GB per single-request file.
+ *
+ * The app POSTs the raw file to `uploadUrl` with exactly `headers`; the file
+ * is then public at `publicUrl`. The token only allows uploading into this
+ * bucket and expires within 24 hours.
+ */
+async function getDirectUploadTarget(originalName, folder = "uploads", contentType) {
+  const fileName = uniqueFileName(folder, originalName, contentType);
+  const request = async (force) => {
+    const { b2, downloadUrl } = await getAuth(force);
+    const { data } = await b2.getUploadUrl({ bucketId: cfg.bucketId });
+    return { data, downloadUrl };
+  };
+  let res;
+  try {
+    res = await request(false);
+  } catch (error) {
+    res = await request(true); // expired auth token: re-authorize once
+  }
+  // B2 wants the name percent-encoded, with "/" left as the folder separator.
+  const encodedName = fileName.split("/").map(encodeURIComponent).join("/");
+  return {
+    uploadUrl: res.data.uploadUrl,
+    method: "POST",
+    headers: {
+      Authorization: res.data.authorizationToken,
+      "X-Bz-File-Name": encodedName,
+      "Content-Type": contentType || "b2/x-auto",
+      "X-Bz-Content-Sha1": "do_not_verify",
+    },
+    fileName,
+    publicUrl: `${res.downloadUrl}/file/${cfg.bucketName}/${encodedName}`,
+  };
+}
+
 module.exports = {
   uploadToBackblaze,
+  getDirectUploadTarget,
 };

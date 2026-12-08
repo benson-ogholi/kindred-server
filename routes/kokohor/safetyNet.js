@@ -6,14 +6,78 @@ const Family = require("../../models/kokohor/Family");
 const { protect } = require("../../middlewares/kokohor/authMiddleware");
 const { uploadToBackblaze } = require("../../utils/uploadToBackblaze");
 const multer = require("multer");
-const { postFamilyActivity } = require("../../utils/kokohor/familyActivity");
+const { removeFamilyActivity } = require("../../utils/kokohor/familyActivity");
+const {
+  emitVault,
+  syncCreatorNote,
+  setLinkedNotesTrashed,
+  deleteLinkedNotes,
+} = require("../../utils/kokohor/noteVaultSync");
 
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 
+// Files normally reach Backblaze straight from the app (POST
+// /api/v1/uploads/direct) and arrive here as URLs, so there is no size cap
+// on that path. Multipart is still accepted for older app builds; that path
+// buffers in memory, hence the (configurable) ceiling.
+const LEGACY_MULTIPART_MB = Number(process.env.UPLOAD_MAX_MB) || 200;
 const storage = multer.memoryStorage();
-const upload = multer({
+const multerUpload = multer({
   storage,
-  limits: { fileSize: 50 * 1024 * 1024 },
+  limits: { fileSize: LEGACY_MULTIPART_MB * 1024 * 1024 },
+});
+const MEDIA_FIELDS = [
+  { name: "images", maxCount: 50 },
+  { name: "audios", maxCount: 50 },
+  { name: "videos", maxCount: 20 },
+  { name: "documents", maxCount: 200 },
+];
+// multer errors become a readable 4xx instead of a bare 500.
+const upload = {
+  fields: () => (req, res, next) =>
+    multerUpload.fields(MEDIA_FIELDS)(req, res, (err) => {
+      if (!err) return next();
+      const message =
+        err.code === "LIMIT_FILE_SIZE"
+          ? `One of the files is larger than ${LEGACY_MULTIPART_MB} MB. Update the app to upload files of any size.`
+          : err.code === "LIMIT_UNEXPECTED_FILE" || err.code === "LIMIT_FILE_COUNT"
+            ? "Too many files in one go. Please add them in smaller batches."
+            : `Upload failed: ${err.message}`;
+      res.status(err.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({ message });
+    }),
+};
+
+const isHttpUrl = (v) => typeof v === "string" && /^https?:\/\/\S+$/i.test(v.trim());
+const parseJsonArray = (raw) => {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      return [];
+    }
+  }
+  return [];
+};
+const parseUrls = (raw) => parseJsonArray(raw).filter(isHttpUrl).map((u) => u.trim());
+const parseDocuments = (raw) =>
+  parseJsonArray(raw)
+    .filter((d) => d && isHttpUrl(d.url))
+    .map((d) => ({
+      url: d.url.trim(),
+      name: String(d.name || "").slice(0, 255),
+      mimeType: String(d.mimeType || "").slice(0, 120),
+      size: Number(d.size) > 0 ? Number(d.size) : 0,
+      folder: String(d.folder || "").slice(0, 255),
+    }));
+
+const io = (req) => req.app.get("io");
+const audienceOf = (net) => [net.createdBy, ...(net.assignedUsers || [])];
+const vaultEvent = (net, action = "upsert") => ({
+  action,
+  safetyNetId: String(net._id),
+  familyId: String(net.family?._id || net.family),
 });
 
 const parseBoolean = (val, fallback = false) => {
@@ -60,45 +124,13 @@ const hasFamilyAccess = (family, userId) => {
   );
 };
 
-const syncPrivateNoteFromSafetyNet = async (userId, safetyNet, familyId) => {
-  if (!safetyNet.shareToMe) {
-    return null;
-  }
-
-  return PrivateNote.findOneAndUpdate(
-    { ownerId: userId, sourceSafetyNetId: safetyNet._id },
-    {
-      $set: {
-        ownerId: userId,
-        title: safetyNet.title,
-        body: safetyNet.description,
-        imageUrls: safetyNet.imageUrls || [],
-        audioUrls: safetyNet.audioUrls || [],
-        videoUrls: safetyNet.videoUrls || [],
-        sourceType: "safety_net",
-        sourceSafetyNetId: safetyNet._id,
-        sourceFamilyId: familyId || safetyNet.family,
-        triggerDate: safetyNet.triggerDate,
-        isPrivateOnly: true,
-        deletedAt: null,
-        purgeAfter: null,
-      },
-    },
-    { upsert: true, new: true, setDefaultsOnInsert: true },
-  );
-};
-
 // ---------------------------------------------------------
 // 1. CREATE SAFETY NET (with optional shareToMe -> PrivateNote)
 // ---------------------------------------------------------
 router.post(
   "/:familyId",
   protect,
-  upload.fields([
-    { name: "images", maxCount: 5 },
-    { name: "audios", maxCount: 5 },
-    { name: "videos", maxCount: 2 },
-  ]),
+  upload.fields(),
   async (req, res) => {
     try {
       const { familyId } = req.params;
@@ -112,30 +144,53 @@ router.post(
       } = req.body;
 
       const family = await Family.findById(familyId);
-      if (
-        !family ||
-        !description ||
-        !hasFamilyAccess(family, req.user._id.toString())
-      ) {
+      if (!family || !hasFamilyAccess(family, req.user._id.toString())) {
         return res
           .status(403)
-          .json({ message: "Unauthorized access to family" });
+          .json({ message: "You're not a member of this family." });
+      }
+      // These used to come back as a misleading 403 "Unauthorized".
+      if (!title || !String(title).trim()) {
+        return res.status(400).json({ message: "Give this Safety Net a title." });
+      }
+      if (!description || !String(description).trim()) {
+        return res.status(400).json({ message: "Write the message this Safety Net should deliver." });
+      }
+      if (!triggerDate || Number.isNaN(new Date(triggerDate).getTime())) {
+        return res.status(400).json({ message: "Choose when this Safety Net should open." });
       }
 
       const processFiles = async (files, folder) => {
         if (!files || files.length === 0) return [];
         return Promise.all(
           files.map((file) =>
-            uploadToBackblaze(file.buffer, file.originalname, folder),
+            uploadToBackblaze(file.buffer, file.originalname, folder, file.mimetype),
           ),
         );
       };
 
-      const [imageUrls, audioUrls, videoUrls] = await Promise.all([
+      const [upImages, upAudios, upVideos] = await Promise.all([
         processFiles(req.files?.["images"], "safety-nets/images"),
         processFiles(req.files?.["audios"], "safety-nets/audios"),
         processFiles(req.files?.["videos"], "safety-nets/videos"),
       ]);
+      const docFiles = req.files?.["documents"] || [];
+      const upDocUrls = await processFiles(docFiles, "safety-nets/documents");
+
+      // Already-uploaded files (direct to storage) arrive as URLs.
+      const imageUrls = [...parseUrls(req.body.imageUrls), ...upImages];
+      const audioUrls = [...parseUrls(req.body.audioUrls), ...upAudios];
+      const videoUrls = [...parseUrls(req.body.videoUrls), ...upVideos];
+      const documents = [
+        ...parseDocuments(req.body.documents),
+        ...upDocUrls.map((url, i) => ({
+          url,
+          name: docFiles[i].originalname,
+          mimeType: docFiles[i].mimetype,
+          size: docFiles[i].size,
+          folder: "",
+        })),
+      ];
 
       const shareToMeBool = parseBoolean(shareToMe, false);
       const parsedAssigned = shareToMeBool
@@ -150,34 +205,27 @@ router.post(
         imageUrls,
         audioUrls,
         videoUrls,
+        documents,
         assignedUsers: parsedAssigned,
         triggerDate,
         isEditable: parseBoolean(isEditable, true),
         shareToMe: shareToMeBool,
       });
 
+      // Only a personal vault ("save to my notes") lives in Personal Notes.
+      // A family vault stays in Safety Net; the two features only share the
+      // passcode lock.
       let privateNote = null;
-      if (shareToMeBool) {
-        // Strictly private to req.user._id: do NOT emit family feed cards or share with family members
-        privateNote = await syncPrivateNoteFromSafetyNet(
-          req.user._id,
-          safetyNet,
-          familyId,
-        );
-      } else {
-        postFamilyActivity(req.app.get("io"), {
-          familyId,
-          authorId: req.user._id,
-          sourceType: "safety_net",
-          sourceId: safetyNet._id,
-          title: "Safety Net vault sealed",
-          body: `"${safetyNet.title}" opens on ${new Date(
-            safetyNet.triggerDate,
-          ).toDateString()}`,
-          toSelf: true,
-          extra: { triggerDate: safetyNet.triggerDate },
-        });
+      try {
+        privateNote = await syncCreatorNote(io(req), safetyNet);
+      } catch (err) {
+        console.error("[safetyNet] note sync failed:", err.message);
       }
+      emitVault(io(req), [req.user._id], vaultEvent(safetyNet));
+
+      // Nothing is posted to the family chat for a vault, ever: a Safety
+      // Net is between its author and the people it is assigned to, and
+      // they are told personally when it opens (cron/safetyNetCrons.js).
 
       res.status(201).json({
         message: shareToMeBool
@@ -187,7 +235,9 @@ router.post(
         privateNote,
       });
     } catch (error) {
-      res.status(500).json({ message: error.message });
+      console.error("[CREATE SAFETY NET ERROR]:", error.message);
+      const status = error.name === "ValidationError" || error.name === "CastError" ? 400 : 500;
+      res.status(status).json({ message: error.message });
     }
   },
 );
@@ -198,11 +248,7 @@ router.post(
 router.put(
   "/:id",
   protect,
-  upload.fields([
-    { name: "images", maxCount: 5 },
-    { name: "audios", maxCount: 5 },
-    { name: "videos", maxCount: 2 },
-  ]),
+  upload.fields(),
   async (req, res) => {
     try {
       const net = await SafetyNet.findById(req.params.id);
@@ -216,12 +262,17 @@ router.put(
           .status(403)
           .json({ message: "Only the creator can edit this" });
       }
+      if (net.status === "RELEASED") {
+        return res.status(423).json({
+          message: "This Safety Net has already opened and can't be changed.",
+        });
+      }
 
       const processFiles = async (files, folder) => {
         if (!files || files.length === 0) return [];
         return Promise.all(
           files.map((file) =>
-            uploadToBackblaze(file.buffer, file.originalname, folder),
+            uploadToBackblaze(file.buffer, file.originalname, folder, file.mimetype),
           ),
         );
       };
@@ -231,6 +282,15 @@ router.put(
         processFiles(req.files?.["audios"], "safety-nets/audios"),
         processFiles(req.files?.["videos"], "safety-nets/videos"),
       ]);
+      const docFiles = req.files?.["documents"] || [];
+      const newDocUrls = await processFiles(docFiles, "safety-nets/documents");
+      const newDocs = newDocUrls.map((url, i) => ({
+        url,
+        name: docFiles[i].originalname,
+        mimeType: docFiles[i].mimetype,
+        size: docFiles[i].size,
+        folder: "",
+      }));
 
       const updateFields = {};
       if (typeof req.body.title === "string") {
@@ -295,6 +355,13 @@ router.put(
         updateFields.videoUrls = [...(net.videoUrls || []), ...newVideos];
       }
 
+      // `documents` (JSON) is the full list the client wants to keep.
+      if (req.body.documents !== undefined) {
+        updateFields.documents = [...parseDocuments(req.body.documents), ...newDocs];
+      } else if (newDocs.length > 0) {
+        updateFields.documents = [...(net.documents || []), ...newDocs];
+      }
+
       // If restored from trash while editing, clear trash markers
       if (net.deletedAt && !parseBoolean(req.body.keepTrashed, false)) {
         updateFields.deletedAt = null;
@@ -308,13 +375,12 @@ router.put(
       );
 
       let privateNote = null;
-      if (updatedNet.shareToMe) {
-        privateNote = await syncPrivateNoteFromSafetyNet(
-          req.user._id,
-          updatedNet,
-          updatedNet.family,
-        );
+      try {
+        privateNote = await syncCreatorNote(io(req), updatedNet);
+      } catch (err) {
+        console.error("[safetyNet] note sync failed:", err.message);
       }
+      emitVault(io(req), audienceOf(updatedNet), vaultEvent(updatedNet));
 
       res.status(200).json({
         message: "Updated successfully",
@@ -471,12 +537,9 @@ router.post("/:id/restore", protect, async (req, res) => {
       { new: true },
     );
 
-    if (restored.shareToMe) {
-      await PrivateNote.findOneAndUpdate(
-        { ownerId: req.user._id, sourceSafetyNetId: restored._id },
-        { $set: { deletedAt: null, purgeAfter: null } },
-      );
-    }
+    await setLinkedNotesTrashed(io(req), restored, { deletedAt: null, purgeAfter: null });
+    await syncCreatorNote(io(req), restored);
+    emitVault(io(req), audienceOf(restored), vaultEvent(restored));
 
     res.status(200).json({
       message: "Safety Net restored",
@@ -515,14 +578,10 @@ router.delete("/:id", protect, async (req, res) => {
         });
       }
 
-      if (net.shareToMe) {
-        await PrivateNote.deleteOne({
-          ownerId: userId,
-          sourceSafetyNetId: net._id,
-        });
-      }
-
+      await deleteLinkedNotes(io(req), net);
       await SafetyNet.findByIdAndDelete(req.params.id);
+      removeFamilyActivity(io(req), net._id);
+      emitVault(io(req), audienceOf(net), vaultEvent(net, "delete"));
       return res.status(200).json({
         message: "Safety Net permanently deleted",
         deletedId: req.params.id,
@@ -552,12 +611,8 @@ router.delete("/:id", protect, async (req, res) => {
         { new: true },
       );
 
-      if (net.shareToMe) {
-        await PrivateNote.findOneAndUpdate(
-          { ownerId: userId, sourceSafetyNetId: net._id },
-          { $set: { deletedAt: now, purgeAfter } },
-        );
-      }
+      await setLinkedNotesTrashed(io(req), trashed, { deletedAt: now, purgeAfter });
+      emitVault(io(req), audienceOf(trashed), vaultEvent(trashed));
 
       return res.status(200).json({
         message: "Moved to Trash for 90 days",
@@ -569,6 +624,14 @@ router.delete("/:id", protect, async (req, res) => {
     await SafetyNet.findByIdAndUpdate(req.params.id, {
       $addToSet: { hiddenFor: userId },
     });
+    // ...and the copy that was locked into their Personal Notes goes to Trash.
+    const copy = await PrivateNote.findOneAndUpdate(
+      { ownerId: userId, sourceSafetyNetId: net._id, deletedAt: null },
+      { $set: { deletedAt: new Date(), purgeAfter: new Date(Date.now() + NINETY_DAYS_MS) } },
+      { new: true },
+    );
+    if (copy) req.app.get("io")?.to(`user:${userId}`).emit("kokohor:notes:changed", { action: "upsert", note: copy });
+    emitVault(io(req), [userId], vaultEvent(net, "delete"));
 
     res.status(200).json({ message: "Safety Net removed from your view" });
   } catch (error) {

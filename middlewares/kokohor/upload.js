@@ -4,7 +4,7 @@ const storage = multer.memoryStorage();
 const upload = multer({
   storage,
   limits: {
-    fileSize: 50 * 1024 * 1024, // 50MB (safe for audio)
+    fileSize: (Number(process.env.UPLOAD_MAX_MB) || 200) * 1024 * 1024, // buffered in memory, see UPLOAD_MAX_MB
   },
 });
 
