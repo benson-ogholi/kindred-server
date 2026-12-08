@@ -1624,9 +1624,7 @@ io.on("connection", (socket) => {
       ) {
         call.answered = true;
         call.answerTime = Date.now();
-        if (call.receiverId && call.receiverId !== "room-participant") {
-          sendCallPush(call.receiverId, { type: "call_cancelled", roomId }, 60000);
-        }
+        // No "call_cancelled" push here — see kookohor-accept-call.
         io.to([
           callRoom(roomId),
           userRoom(call.callerId),
@@ -1794,10 +1792,12 @@ io.on("connection", (socket) => {
     info.answerTime = Date.now();
     clearRingTimer(roomId);
 
-    // --- INTEGRATED: clear notification on any other device/session the receiver has ---
-    if (info.receiverId && info.receiverId !== "room-participant") {
-      sendCallPush(info.receiverId, { type: "call_cancelled", roomId }, 60000);
-    }
+    // Deliberately NO "call_cancelled" push on accept. A user has one push
+    // token, so that push went to the same phone that had just answered,
+    // and the app read it as "the caller hung up" and tore the call down a
+    // second after pickup (screen gone on the callee, caller stuck on
+    // "connecting", no audio, timer never started). The answering phone
+    // clears its own ringing notification when it connects.
 
     // userRoom() for both people, so it reaches them even if they haven't joined the call room yet
     io.to([
