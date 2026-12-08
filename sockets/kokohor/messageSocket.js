@@ -394,6 +394,45 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
         `✅ [send_message] Broadcasted 'receive_message' to room: ${roomUuid}`
       );
 
+      // Tell BOTH people's Messages lists straight away, before the (slow)
+      // push below. This used to go to a room named after the bare user
+      // id, which no socket ever joins (personal rooms are `user:<id>`),
+      // and never to the sender at all — so a new chat did not show up in
+      // Messages on either phone until the list was reloaded.
+      try {
+        const roomUnread = await Message.countDocuments({
+          roomUuid,
+          receiverId,
+          isRead: false,
+        });
+        const latest = {
+          roomUuid,
+          lastMessage:
+            newMessage.message ||
+            (messageType !== "text" ? `Sent a ${messageType}` : ""),
+          timestamp: newMessage.timestamp,
+          senderId,
+          senderName: newMessage.senderName,
+          senderProfilePicture: newMessage.senderProfilePicture,
+          receiverId,
+          receiverName: data.receiverName || "",
+          receiverProfilePicture: newMessage.receiverProfilePicture,
+          isRequest,
+        };
+        io.to(userRoom(receiverId)).emit(`latest_msg_${receiverId}`, {
+          ...latest,
+          unreadCount: roomUnread,
+          profilePicture: newMessage.senderProfilePicture,
+        });
+        io.to(userRoom(senderId)).emit(`latest_msg_${senderId}`, {
+          ...latest,
+          unreadCount: 0,
+          profilePicture: newMessage.receiverProfilePicture,
+        });
+      } catch (latestErr) {
+        console.error("❌ [send_message] inbox update failed:", latestErr);
+      }
+
       if (isRequest) {
         // Receiver may not have this room open — surface it as a request
         // they can see from their Requests list too.
@@ -413,11 +452,14 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
           notificationBody = "Sent a voice message";
 
         await sendPushNotificationToUser(receiverId, {
-          title: isRequest ? `${senderName || "Someone"} sent a message request` : senderName || "New Message",
-          body: isRequest ? "Tap to view their message" : notificationBody,
-          router: isRequest ? "/messages/requests" : "/messages/chat",
+          // A first message from someone new is still an ordinary chat in
+          // the app: there is no separate Requests screen to send it to.
+          title: senderName || "New Message",
+          body: notificationBody,
+          router: "/messages/chat",
           data: {
-            type: isRequest ? "message_request" : "chat_message",
+            type: "chat_message",
+            isRequest,
             uuid: roomUuid,
             messageUuid,
             senderId,
@@ -453,18 +495,6 @@ function registerMessageSocketHandlers(io, socket, { onlineUsers }) {
         roomUuid,
         unreadCount,
         lastMessage: newMessage.message,
-      });
-
-      io.to(receiverId).emit(`latest_msg_${receiverId}`, {
-        roomUuid,
-        lastMessage: newMessage.message,
-        timestamp: newMessage.timestamp,
-        senderId,
-        senderName: newMessage.senderName,
-        receiverId,
-        unreadCount,
-        isRequest,
-        profilePicture: newMessage.senderProfilePicture,
       });
 
       console.log(
