@@ -18,9 +18,29 @@ const featureFlags = require("./featureFlags");
 const CACHE_MS = 5000;
 let cached = { callsEnabled: true, message: null, at: 0 };
 
+let refreshing = null;
+
+/**
+ * Answers from the last known value at once and refreshes it in the
+ * background when it is older than CACHE_MS. Signalling messages (offer,
+ * answer) used to wait for two database reads whenever the cache had
+ * expired, which added that round trip to the call's connect time. Only
+ * the very first read after a restart waits.
+ */
 async function getCallSettings() {
   const now = Date.now();
   if (now - cached.at < CACHE_MS) return cached;
+  if (!refreshing) {
+    refreshing = loadCallSettings().finally(() => {
+      refreshing = null;
+    });
+  }
+  if (cached.at > 0) return cached;
+  return refreshing;
+}
+
+async function loadCallSettings() {
+  const now = Date.now();
   try {
     const s = await BotSettings.getSettings();
     // Calls are gated by BOTH the dedicated switch and the `calls` feature

@@ -64,6 +64,7 @@ const requireRightForBody = (req, res, next) => {
 
 // ---- Feeds ----
 router.get("/public", controller.getPublicFeed);
+router.get("/tag/:tag", controller.getByHashtag);
 router.get("/family/:familyId", controller.getFeed);
 router.get("/unread-counts", controller.getUnreadCounts);
 router.post("/family/:familyId/read", controller.markFamilyRead);
