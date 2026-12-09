@@ -240,6 +240,9 @@ async function refreshQualification(referrals) {
       r.status = "qualified";
       r.qualifiedAt = now;
     });
+    // Pay the referrer's bonus (once per referral; a no-op while it is 0).
+    const { creditReferralBonus } = require("./wallet");
+    for (const r of qualified) await creditReferralBonus(r);
   }
   return referrals;
 }
