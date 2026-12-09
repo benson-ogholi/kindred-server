@@ -5,8 +5,8 @@ const path = require("path");
 /**
  * Uploads a file to Backblaze B2 and returns its public URL.
  *
- * Config comes from env (set these on Render, then rotate the old key that
- * was committed in this file):
+ * Config comes from env only (.env locally, Render's Environment tab in
+ * production):
  *   B2_KEY_ID, B2_APPLICATION_KEY, B2_BUCKET_ID, B2_BUCKET_NAME
  * The bucket must be PUBLIC ("allPublic") for the returned URL to load in
  * the app; a private bucket returns 401 for every image.
@@ -22,20 +22,22 @@ const path = require("path");
  *  - Authorization is cached (it was redone for every single file, which is
  *    slow — a post with a few photos could exceed the app's request timeout).
  */
-const LEGACY = {
-  keyId: "005d9f00d16e3ab0000000001",
-  key: "K00565ncxQxMwU30n+xNn2v+UnMSbMI",
-  bucketId: "8d291fe010fd01e69eb30a1b",
-  bucketName: "production-development",
-};
 const cfg = {
-  keyId: process.env.B2_KEY_ID || LEGACY.keyId,
-  key: process.env.B2_APPLICATION_KEY || LEGACY.key,
-  bucketId: process.env.B2_BUCKET_ID || LEGACY.bucketId,
-  bucketName: process.env.B2_BUCKET_NAME || LEGACY.bucketName,
+  keyId: process.env.B2_KEY_ID,
+  key: process.env.B2_APPLICATION_KEY,
+  bucketId: process.env.B2_BUCKET_ID,
+  bucketName: process.env.B2_BUCKET_NAME,
 };
-if (!process.env.B2_KEY_ID) {
-  console.warn("[B2] B2_KEY_ID not set — using the key committed in utils/uploadToBackblaze.js. Set env vars and rotate it.");
+const MISSING_B2 = Object.entries({
+  B2_KEY_ID: cfg.keyId,
+  B2_APPLICATION_KEY: cfg.key,
+  B2_BUCKET_ID: cfg.bucketId,
+  B2_BUCKET_NAME: cfg.bucketName,
+})
+  .filter(([, v]) => !v)
+  .map(([k]) => k);
+if (MISSING_B2.length) {
+  console.error(`[B2] Missing env: ${MISSING_B2.join(", ")} — uploads will fail until they are set.`);
 }
 
 const AUTH_TTL_MS = 20 * 60 * 60 * 1000; // B2 tokens last 24h
@@ -45,6 +47,9 @@ let authPromise = null;
 async function getAuth(force = false) {
   if (!force && auth && Date.now() - auth.at < AUTH_TTL_MS) return auth;
   if (!force && authPromise) return authPromise;
+  if (MISSING_B2.length) {
+    throw new Error(`Backblaze B2 is not configured (missing ${MISSING_B2.join(", ")})`);
+  }
   authPromise = (async () => {
     const b2 = new B2({ applicationKeyId: cfg.keyId, applicationKey: cfg.key });
     const res = await b2.authorize();
