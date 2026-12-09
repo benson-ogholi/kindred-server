@@ -108,9 +108,11 @@ router.get("/", protect, checkStatus, async (req, res) => {
     const currentUserId = req.user._id;
     const userIdStr = currentUserId.toString();
 
-    const families = await Family.find({
-      $or: [{ owner: currentUserId }, { members: currentUserId }],
-    })
+    // Only families the person is a MEMBER of. Being listed as an owner is
+    // not enough: an owner who left, was removed, or handed the family over
+    // must stop seeing it (owners are always members too — see leave /
+    // remove-user, which take a person out of both lists).
+    const families = await Family.find({ members: currentUserId })
       .populate("owner", "firstName lastName email profilePicture")
       .populate("members", "firstName lastName email profilePicture")
       .sort({ createdAt: -1 });
@@ -1153,11 +1155,15 @@ router.post("/:familyId/leave", protect, checkStatus, async (req, res) => {
     // Remove user from members
     family.members = family.members.filter((id) => id.toString() !== userId);
 
-    // Remove user from owners (if they were an owner)
-    if (Array.isArray(family.owners)) {
-      family.owners = family.owners.filter((id) => id.toString() !== userId);
-    } else if (family.owner && family.owner.toString() === userId) {
-      family.owner = null; // Fallback if owner is stored as a single reference
+    // Remove user from owners. (This used to look at a non-existent
+    // `owners` field, so an owner who left with a co-owner still in place
+    // stayed an owner — and kept seeing the family.)
+    family.owner = (family.owner || []).filter((id) => id.toString() !== userId);
+    // Never leave a family without an owner: the longest-standing remaining
+    // member takes over.
+    const memberIds = family.members.map((id) => id.toString());
+    if (!family.owner.some((id) => memberIds.includes(id.toString()))) {
+      family.owner = [family.members[0]];
     }
 
     // Clean up other arrays
