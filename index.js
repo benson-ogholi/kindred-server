@@ -186,6 +186,7 @@ app.use("/api/v1/feed", unifiedContentRoutes);
 app.use("/api/v1/status", statusRoutes);
 app.use("/api/v1/calls", require("./routes/kokohor/callConfig"));
 app.use("/api/v1/referrals", require("./routes/kokohor/referrals"));
+app.use("/api/v1/wallet", require("./routes/kokohor/wallet"));
 // Single-file uploads to Backblaze -> { url } (photos / voice notes for posts)
 app.use("/api/v1/uploads", require("./routes/kokohor/uploads"));
 app.use("/api/v1/connections", require("./routes/kokohor/connections"));

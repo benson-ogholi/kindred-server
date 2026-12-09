@@ -100,6 +100,12 @@ router.get("/api/v1/share/post/:id", async (req, res) => {
 
 router.get(["/post/:id", "/p/:id"], async (req, res) => {
   const id = String(req.params.id || "");
+  if (req.query.ref) {
+    try {
+      const { recordEvent } = require("../../utils/kokohor/referrals");
+      await recordEvent(req, req.query.ref, "click");
+    } catch {}
+  }
   let preview = null;
   try {
     preview = await publicPreview(id);
@@ -113,8 +119,11 @@ router.get(["/post/:id", "/p/:id"], async (req, res) => {
     ? preview.body || "Open it in the Kokohor app."
     : "This post is shared within a Kokohor family circle. Open it in the app to view it.";
   const image = preview && !preview.restricted ? preview.image : "";
-  const appUrl = `kokohor://post/${encodeURIComponent(id)}`;
-  const intentUrl = `intent://post/${encodeURIComponent(id)}#Intent;scheme=kokohor;package=${ANDROID_PACKAGE};S.browser_fallback_url=${encodeURIComponent(PLAY_STORE_URL)};end`;
+  const refQ = /^[A-Za-z0-9]{4,16}$/.test(String(req.query.ref || ""))
+    ? `?ref=${req.query.ref}`
+    : "";
+  const appUrl = `kokohor://post/${encodeURIComponent(id)}${refQ}`;
+  const intentUrl = `intent://post/${encodeURIComponent(id)}${refQ}#Intent;scheme=kokohor;package=${ANDROID_PACKAGE};S.browser_fallback_url=${encodeURIComponent(PLAY_STORE_URL)};end`;
 
   res.set("Content-Type", "text/html; charset=utf-8").send(`<!doctype html>
 <html lang="en"><head>
@@ -203,6 +212,31 @@ router.get(["/r/:code", "/invite/:code"], async (req, res) => {
     path: `r/${code}`,
     title: name ? `${name} invited you to Kokohor` : "You're invited to Kokohor",
     desc: `Join your family circle on Kokohor. Your invite code is ${code} — it is applied automatically when you open the app from this link.`,
+  });
+});
+
+// Family invite link: /family/join/<inviteCode>?ref=<sharer's referral code>.
+// Logs the referral click (so a fresh install can be matched to the sharer)
+// and names the family, which the holder of an invite may know.
+router.get("/family/join/:code", async (req, res) => {
+  const { recordEvent, normalizeCode } = require("../../utils/kokohor/referrals");
+  const code = String(req.params.code || "").trim().slice(0, 40);
+  const ref = normalizeCode(req.query.ref);
+  let familyName = "";
+  try {
+    const Family = require("../../models/kokohor/Family");
+    const fam = await Family.findOne({ inviteCode: code }).select("name").lean();
+    familyName = fam?.name || "";
+  } catch {}
+  if (ref) {
+    try {
+      await recordEvent(req, ref, "click");
+    } catch {}
+  }
+  sendAppLanding(res, {
+    path: `family/join/${encodeURIComponent(code)}${ref ? `?ref=${ref}` : ""}`,
+    title: familyName ? `Join "${familyName}" on Kokohor` : "You're invited to a family on Kokohor",
+    desc: `Open this in the Kokohor app to join. If you don't have the app yet, install it and use the family code ${code}.`,
   });
 });
 
