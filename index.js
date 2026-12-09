@@ -418,12 +418,11 @@ const createCallMessage = async ({
     if (status === "missed") {
       text = `Missed ${isVideo ? "video" : "voice"} call`;
     } else if (status === "rejected") {
-      text = "Call declined";
+      text = isVideo ? "Video call declined" : "Call declined";
     } else {
+      const label = isVideo ? "Video call ended" : "Call ended";
       text =
-        duration > 0
-          ? `Call ended • ${formatCallDuration(duration)}`
-          : "Call ended";
+        duration > 0 ? `${label} • ${formatCallDuration(duration)}` : label;
     }
 
     const newMessage = new Message({
@@ -452,6 +451,7 @@ const createCallMessage = async ({
       timestamp: newMessage.timestamp.toISOString(),
       messageType: "call",
       callStatus: status,
+      callType: isVideo ? "video" : "audio",
       duration,
       status: "sent",
     });
@@ -1955,6 +1955,25 @@ io.on("connection", (socket) => {
             timestamp: { $ifNull: ["$timestamp", "$$NOW"] },
             messageType: { $literal: "call" },
             callStatus: { $ifNull: ["$callStatus", "ended"] },
+            // Older call messages have no callType field: fall back to the
+            // text ("Missed video call") so they still show the right kind.
+            callType: {
+              $ifNull: [
+                "$callType",
+                {
+                  $cond: [
+                    {
+                      $regexMatch: {
+                        input: { $ifNull: ["$message", ""] },
+                        regex: /video/i,
+                      },
+                    },
+                    "video",
+                    "audio",
+                  ],
+                },
+              ],
+            },
             duration: { $ifNull: ["$duration", 0] },
             isCaller: { $eq: ["$senderId", userId] },
             roomId: "$roomUuid",
