@@ -1,16 +1,27 @@
 const mongoose = require("mongoose");
 
+/**
+ * Accounts a parent creates for a child start with only an email and a
+ * password: the child adds their name after verifying, and has no phone.
+ * Those fields are required for everyone else. Covers accounts that are, or
+ * once were, parent-managed (graduatedAt is set when controls end).
+ */
+function requiredUnlessChildAccount() {
+  const p = this.parentalProfile || {};
+  return !p.guardianId && !p.graduatedAt;
+}
+
 const userSchema = new mongoose.Schema(
   {
     /* 👤 BASIC PROFILE INFO */
     firstName: {
       type: String,
-      required: true,
+      required: requiredUnlessChildAccount,
       trim: true,
     },
     lastName: {
       type: String,
-      required: true,
+      required: requiredUnlessChildAccount,
       trim: true,
     },
     email: {
@@ -22,11 +33,11 @@ const userSchema = new mongoose.Schema(
     },
     phone: {
       type: String,
-      required: true,
+      required: requiredUnlessChildAccount,
     },
     dateOfBirth: {
       type: String, // Format: dd/mm/yyyy
-      required: true,
+      required: requiredUnlessChildAccount,
     },
     bio: {
       type: String,
@@ -305,6 +316,15 @@ const userSchema = new mongoose.Schema(
 
       /** Always allowed, regardless of the stranger rules above. */
       trustedContacts: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+
+      /** IANA zone reported by the child's phone, e.g. "Africa/Lagos".
+       *  Quiet hours and the daily budget are measured in this zone. */
+      timezone: { type: String, default: "" },
+      /** Time spent in the app on `day` (YYYY-MM-DD in `timezone`). */
+      usage: {
+        day: { type: String, default: "" },
+        seconds: { type: Number, default: 0 },
+      },
     },
 
     /* 🚫 BLOCK & SNOOZE (see utils/kokohor/moderation.js) */
