@@ -11,7 +11,7 @@ const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 
 async function familiesOf(userId) {
-  const families = await Family.find({ $or: [{ owner: userId }, { members: userId }] })
+  const families = await Family.find({ members: userId })
     .select("_id")
     .lean();
   return families.map((f) => String(f._id));

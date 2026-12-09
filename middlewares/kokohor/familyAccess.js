@@ -24,10 +24,11 @@ function toIdArray(value) {
 async function isFamilyMember(userId, familyId) {
   const family = await Family.findById(familyId).select("owner members").lean();
   if (!family) return false;
-  const owners = toIdArray(family.owner).map((id) => id.toString());
+  // Membership is the members list. An owner who left or was removed is
+  // no longer in it and must lose access, even if the owner list still
+  // names them.
   const members = toIdArray(family.members).map((id) => id.toString());
-  const uid = userId.toString();
-  return owners.includes(uid) || members.includes(uid);
+  return members.includes(userId.toString());
 }
 
 async function getMembership(userId, familyId) {

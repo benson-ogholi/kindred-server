@@ -7,6 +7,7 @@ const { chatCompletion } = require("./aiProvider");
 const pacing = require("./botPacing");
 const BotPostPacing = require("../../models/kokohor/BotPostPacing");
 const { humanizeTypos } = require("./humanize");
+const mix = require("./botMix");
 const {
   fullRoster,
   isBotEmail,
@@ -263,17 +264,34 @@ async function generatePosts(count, settings) {
   const roster = fullRoster();
   const selected = shuffled(roster).slice(0, Math.min(count, roster.length));
 
-  // Most automated posts are lessons (finance, wealth creation, leadership,
-  // health, relationships). BOT_EDUCATIVE_SHARE (0–1, default 1) leaves room
-  // for the old one-line banter if an admin wants some of it back.
+  // Mix (botMix.js): ~10% current Nigerian news, ~25% fun /
+  // entertainment / sports, the rest lessons (finance, wealth creation,
+  // leadership, health, relationships). BOT_EDUCATIVE_SHARE (0–1, default 1)
+  // still leaves room for the old one-line banter within the lesson share.
   const share = education.educativeShare();
   const lessons = [];
   const banter = [];
+  const fun = [];
+  const news = [];
   for (const bot of selected) {
-    (Math.random() < share ? lessons : banter).push(bot);
+    const kind = mix.pickKind();
+    if (kind === "news") news.push(bot);
+    else if (kind === "fun") fun.push(bot);
+    else (Math.random() < share ? lessons : banter).push(bot);
   }
 
   const results = [];
+
+  if (news.length) {
+    const made = await generateNews(news);
+    results.push(...made.items);
+    // No fresh headline for a slot → it becomes a lesson, never made-up news.
+    lessons.push(...made.leftover);
+  }
+
+  if (fun.length) {
+    results.push(...(await generateFun(fun, settings)));
+  }
 
   if (lessons.length) {
     results.push(...(await generateLessons(lessons, settings)));
@@ -309,6 +327,93 @@ async function generatePosts(count, settings) {
   }
 
   return results;
+}
+
+/**
+ * One real, recent Nigerian headline per bot, newest first, skipping any
+ * already posted. Returns the bots that got none as `leftover`.
+ */
+async function generateNews(bots) {
+  let headlines = [];
+  try {
+    headlines = await mix.nigerianHeadlines();
+  } catch (err) {
+    console.log(`[botEngine] news feeds unavailable: ${err.message}`);
+  }
+  const fresh = headlines.filter((h) => !wasRecentlyPosted(h.link));
+  const items = [];
+  const leftover = [];
+  for (const bot of bots) {
+    const h = fresh.shift();
+    if (!h) {
+      leftover.push(bot);
+      continue;
+    }
+    items.push({
+      bot,
+      kind: "news",
+      dedupeKey: h.link,
+      title: `📰 ${h.title}`,
+      text: mix.formatNews(h),
+      category: "nigeria_news",
+      categoryLabel: "Nigeria News",
+      sourceName: h.source,
+      sourceUrl: h.link,
+      source: "rss",
+      educative: false,
+    });
+  }
+  return { items, leftover };
+}
+
+/** Light posts: entertainment, sports and fun, matched to the persona. */
+async function generateFun(bots, settings) {
+  const assignments = bots.map((bot) => ({
+    bot,
+    theme: mix.funThemeForPersona(bot.persona),
+  }));
+  const results = assignments.map((a) => ({
+    bot: a.bot,
+    kind: "fun",
+    theme: a.theme,
+    raw: null,
+    source: "fallback",
+  }));
+  const res = await aiText(settings, {
+    system:
+      "You write short, warm, family-friendly Nigerian social media posts. You follow formatting instructions exactly.",
+    user: mix.buildFunPrompt(assignments),
+    temperature: 0.95,
+    maxTokens: 90 * assignments.length + 100,
+  });
+  if (res.ok) {
+    parseNumbered(res.text, assignments.length).forEach((text, i) => {
+      if (text && !/#/.test(text)) {
+        results[i].raw = text;
+        results[i].source = res.provider;
+      }
+    });
+  } else {
+    console.log(`[botEngine] fun generation unavailable (${res.reason}) — using the fun library`);
+  }
+  return results.map((r) => {
+    const text =
+      r.raw && !wasRecentlyPosted(r.raw)
+        ? r.raw
+        : pick(mix.FUN_LIBRARY[r.theme].filter((t) => !wasRecentlyPosted(t))) ||
+          pick(mix.FUN_LIBRARY[r.theme]);
+    const theme = mix.FUN_THEMES[r.theme];
+    return {
+      bot: r.bot,
+      kind: "fun",
+      dedupeKey: text,
+      text: mix.formatFun(r.theme, text),
+      category: r.theme,
+      categoryLabel: theme.label,
+      source: text === r.raw ? r.source : "fallback",
+      educative: false,
+    };
+  });
 }
 
 /**
@@ -457,7 +562,7 @@ async function createBotPosts(count, idByEmail, family, rosterByEmail, settings)
     if (!authorId) continue;
     // Posts recycle their fallbacks the same way comments do.
     // A lesson is identified by its title; banter by its whole text.
-    const dedupeKey = item.educative ? item.title : item.text;
+    const dedupeKey = item.dedupeKey || (item.educative ? item.title : item.text);
     if (wasRecentlyPosted(dedupeKey)) continue;
     rememberPostedText(dedupeKey);
 
@@ -472,8 +577,10 @@ async function createBotPosts(count, idByEmail, family, rosterByEmail, settings)
       visibility: "public",
       // Lessons are published exactly as written: deliberate typos belong
       // in casual banter, not in a post people may act on.
-      title: item.educative ? item.title : undefined,
-      body: item.educative ? item.text : humanizeTypos(item.text),
+      title: item.title || undefined,
+      // Only casual banter gets deliberate typos — never lessons, news
+      // (quoted from a real outlet) or fun posts with riddle answers.
+      body: item.educative || item.kind ? item.text : humanizeTypos(item.text),
       meta: {
         generatedByBot: true,
         automated: true,
@@ -486,6 +593,20 @@ async function createBotPosts(count, idByEmail, family, rosterByEmail, settings)
               categoryLabel: category.label,
               attribution: education.ATTRIBUTION,
               disclaimer: category.disclaimer,
+            }
+          : {}),
+        ...(item.kind
+          ? {
+              postKind: item.kind,
+              category: item.category,
+              categoryLabel: item.categoryLabel,
+              ...(item.kind === "news"
+                ? {
+                    sourceName: item.sourceName,
+                    sourceUrl: item.sourceUrl,
+                    attribution: `Headline from ${item.sourceName}`,
+                  }
+                : {}),
             }
           : {}),
       },
