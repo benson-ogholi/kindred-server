@@ -210,6 +210,9 @@ const userSchema = new mongoose.Schema(
     passcodeAttempts: { type: Number, default: 0 },
     passcodeLockedUntil: { type: Date, default: null },
     requiresSecurityQuestion: { type: Boolean, default: false },
+    /** Personal Notes ask for the passcode unless the user turned this off.
+     *  Safety Net always asks; this only affects Notes. */
+    notesLockEnabled: { type: Boolean, default: true },
     /* 🔐 PRIVACY & SHARING PREFERENCES */
     privacySettings: {
       showNameInDonations: {
