@@ -480,6 +480,56 @@ exports.getFeed = async (req, res) => {
   }
 };
 
+/**
+ * GET /feed/tag/:tag — every post carrying a hashtag (what a trend is made
+ * of), newest first. Public posts, plus posts in the reader's own families;
+ * the same block / hide rules as the feeds.
+ */
+exports.getByHashtag = async (req, res) => {
+  try {
+    const raw = String(req.params.tag || "").replace(/^#/, "").trim();
+    if (!/^[A-Za-z][A-Za-z0-9_]{1,40}$/.test(raw)) {
+      return res.status(400).json({ message: "Not a valid hashtag" });
+    }
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
+    const tagRe = new RegExp(`#${raw}(?![A-Za-z0-9_])`, "i");
+
+    const Family = require("../../models/kokohor/Family");
+    const myFamilies = await Family.find({ members: req.user._id }).distinct("_id");
+    const mod = await getModeration(req.user._id);
+    const filter = {
+      $and: [
+        { $or: [{ visibility: "public" }, { family: { $in: myFamilies } }] },
+        { $or: [{ body: tagRe }, { title: tagRe }] },
+      ],
+      type: { $nin: ["message", "group_call"] },
+      hiddenFor: { $ne: req.user._id },
+    };
+    if (mod.blockedUsers.size) filter.author = { $nin: [...mod.blockedUsers] };
+    if (mod.blockedFamilies.size) {
+      filter.$and.push({ family: { $nin: [...mod.blockedFamilies] } });
+    }
+
+    const [items, total] = await Promise.all([
+      UnifiedContent.find(filter)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
+        .populate(
+          "comments.author",
+          "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"
+        ),
+      UnifiedContent.countDocuments(filter),
+    ]);
+    res.json({ tag: raw, items, total, page, limit });
+  } catch (err) {
+    console.error("[unifiedContent.getByHashtag]", err);
+    res.status(500).json({ message: "Failed to load posts for this trend" });
+  }
+};
+
 exports.getPublicFeed = async (req, res) => {
   try {
     const { type, page = 1, limit = 20 } = req.query;
