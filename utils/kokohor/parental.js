@@ -181,11 +181,87 @@ function withinQuietWindow(minuteOfDay, startMinute, endMinute) {
   return minuteOfDay >= start || minuteOfDay < end;
 }
 
+/** True for a time zone name this runtime understands. */
+function isValidTimeZone(tz) {
+  if (!tz || typeof tz !== "string" || tz.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The child's local day ("YYYY-MM-DD") and minute of the day.
+ * Uses the zone their phone reported; before it has reported one, the
+ * server's own clock (the previous behaviour).
+ */
+function localClock(user, now = new Date()) {
+  const tz = user?.parentalProfile?.timezone;
+  if (isValidTimeZone(tz)) {
+    const parts = Object.fromEntries(
+      new Intl.DateTimeFormat("en-CA", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      })
+        .formatToParts(now)
+        .map((p) => [p.type, p.value])
+    );
+    return {
+      day: `${parts.year}-${parts.month}-${parts.day}`,
+      minuteOfDay: (Number(parts.hour) % 24) * 60 + Number(parts.minute),
+    };
+  }
+  const pad = (n) => String(n).padStart(2, "0");
+  return {
+    day: `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`,
+    minuteOfDay: now.getHours() * 60 + now.getMinutes(),
+  };
+}
+
 function inQuietHours(childUser, now = new Date()) {
   const quiet = childUser?.parentalProfile?.restrictions?.quietHours;
   if (!quiet?.enabled) return false;
-  const minuteOfDay = now.getHours() * 60 + now.getMinutes();
+  const { minuteOfDay } = localClock(childUser, now);
   return withinQuietWindow(minuteOfDay, quiet.startMinute, quiet.endMinute);
+}
+
+/** Today's screen-time budget for a managed child. */
+function screenTimeState(user, now = new Date()) {
+  const limitMinutes = Number(user?.parentalProfile?.restrictions?.dailyScreenMinutes) || 0;
+  const { day } = localClock(user, now);
+  const usage = user?.parentalProfile?.usage || {};
+  const usedSeconds = usage.day === day ? Number(usage.seconds) || 0 : 0;
+  const usedMinutes = Math.floor(usedSeconds / 60);
+  return {
+    day,
+    limitMinutes,
+    usedMinutes,
+    remainingMinutes: limitMinutes > 0 ? Math.max(0, limitMinutes - usedMinutes) : null,
+    limitReached: limitMinutes > 0 && usedSeconds >= limitMinutes * 60,
+  };
+}
+
+/**
+ * Adds foreground time reported by the child's phone (at most 5 minutes a
+ * report, so a bad clock can't burn the whole day) and resets at local
+ * midnight. Atomic, so two devices reporting together both count.
+ */
+async function recordScreenTime(user, seconds, now = new Date()) {
+  const add = Math.max(0, Math.min(300, Math.round(Number(seconds) || 0)));
+  const { day } = localClock(user, now);
+  const sameDay = user?.parentalProfile?.usage?.day === day;
+  const update = sameDay
+    ? { $inc: { "parentalProfile.usage.seconds": add } }
+    : { $set: { "parentalProfile.usage.day": day, "parentalProfile.usage.seconds": add } };
+  const fresh = await User.findOneAndUpdate({ _id: user._id }, update, { new: true });
+  return fresh || user;
 }
 
 /**
@@ -282,6 +358,10 @@ module.exports = {
   isStrangerToChild,
   inQuietHours,
   withinQuietWindow,
+  isValidTimeZone,
+  localClock,
+  screenTimeState,
+  recordScreenTime,
   checkChildCommunication,
   canChildJoinGroup,
   logParentalEvent,

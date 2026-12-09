@@ -23,6 +23,8 @@ const EVENT_TYPES = [
   "view_only_session",
   "graduated_to_adult",
   "child_onboarded",
+  "screen_time_reached",
+  "released_by_parent",
 ];
 
 const ParentalAuditLogSchema = new mongoose.Schema(

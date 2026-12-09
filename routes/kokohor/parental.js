@@ -17,6 +17,10 @@ const {
   graduateIfAdult,
   refreshMinorFlag,
   logParentalEvent,
+  inQuietHours,
+  isValidTimeZone,
+  screenTimeState,
+  recordScreenTime,
 } = require("../../utils/kokohor/parental");
 
 const OTP_TTL_MS = 15 * 60 * 1000;
@@ -44,7 +48,33 @@ const serializeChild = (child) => ({
   onboardingComplete: !!child.parentalProfile?.onboardingComplete,
   restrictions: child.parentalProfile?.restrictions || {},
   trustedContacts: child.parentalProfile?.trustedContacts || [],
+  timezone: child.parentalProfile?.timezone || null,
+  screenTime: screenTimeState(child),
+  quietHoursActive: inQuietHours(child),
 });
+
+/** Saves the PIN check shared by every guarded parent action. */
+async function checkParentPin(req) {
+  const parent = await User.findById(req.user._id);
+  if (!parent?.parentalPin?.hash) return true;
+  return bcrypt.compare(String(req.body?.pin || ""), parent.parentalPin.hash);
+}
+
+/** What the child's phone needs to decide whether to lock. */
+function childStatus(user, guardian) {
+  const screenTime = screenTimeState(user);
+  const quietHoursActive = inQuietHours(user);
+  const quiet = user.parentalProfile?.restrictions?.quietHours || {};
+  return {
+    guardianName: guardian
+      ? [guardian.firstName, guardian.lastName].filter(Boolean).join(" ") || "Your parent"
+      : null,
+    quietHoursActive,
+    quietHours: quiet,
+    screenTime,
+    locked: quietHoursActive ? "quiet_hours" : screenTime.limitReached ? "screen_time" : null,
+  };
+}
 
 /** Loads a child and confirms the caller is their guardian. */
 async function loadOwnChild(req, childId) {
@@ -262,13 +292,20 @@ router.post("/children/verify", async (req, res) => {
           message: "Choose a password of at least 6 characters.",
         });
       }
+      const dob = invite.childDateOfBirth ? new Date(invite.childDateOfBirth) : null;
+      const pad = (n) => String(n).padStart(2, "0");
       child = new User({
         firstName: invite.firstName || "",
         lastName: "",
         email,
         password: await bcrypt.hash(password, 10),
+        dateOfBirth: dob
+          ? `${pad(dob.getUTCDate())}/${pad(dob.getUTCMonth() + 1)}/${dob.getUTCFullYear()}`
+          : undefined,
         isVerified: true,
         avatarConfig: randomAvatarConfig(),
+        // Set before the first save so the name/phone requirements are relaxed.
+        parentalProfile: { guardianId: invite.guardianId },
       });
     }
 
@@ -643,7 +680,7 @@ router.post("/view-only/exit", protect, async (req, res) => {
   });
 });
 
-/** GET /api/v1/parental/me — what restrictions apply to the caller. */
+/** GET /api/v1/parental/me?tz=Africa/Lagos — what restrictions apply to the caller. */
 router.get("/me", protect, async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
@@ -652,7 +689,20 @@ router.get("/me", protect, async (req, res) => {
     const { graduated, age } = await graduateIfAdult(user);
     if (!graduated) await refreshMinorFlag(user);
 
+    const managed = isManagedChild(user);
+    // Remember the child's zone so quiet hours follow their clock. A parent
+    // peeking in view-only mode must not overwrite it with their own.
+    const tz = String(req.query.tz || "");
+    if (managed && !req.viewOnly && isValidTimeZone(tz) && user.parentalProfile.timezone !== tz) {
+      user.parentalProfile.timezone = tz;
+      await user.save().catch(() => {});
+    }
+    const guardian = managed
+      ? await User.findById(user.parentalProfile.guardianId).select("firstName lastName").lean()
+      : null;
+
     res.json({
+      ...(managed ? childStatus(user, guardian) : {}),
       success: true,
       isManagedChild: isManagedChild(user),
       justGraduated: graduated,
@@ -665,6 +715,163 @@ router.get("/me", protect, async (req, res) => {
   } catch (err) {
     console.error("[parental/me]", err);
     res.status(500).json({ success: false, message: "Couldn't load parental status" });
+  }
+});
+
+/**
+ * POST /api/v1/parental/me/usage  { seconds }
+ * The child's phone reports time spent in the app about once a minute.
+ * View-only sessions can't reach this (it's a write), so a parent looking
+ * around never uses up the child's time.
+ */
+router.post("/me/usage", protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+    if (!isManagedChild(user)) return res.json({ success: true, managed: false });
+
+    const before = screenTimeState(user);
+    const fresh = await recordScreenTime(user, req.body?.seconds);
+    const after = screenTimeState(fresh);
+    if (!before.limitReached && after.limitReached) {
+      await logParentalEvent({
+        childId: user._id,
+        guardianId: user.parentalProfile.guardianId,
+        type: "screen_time_reached",
+        summary: `Reached today's ${after.limitMinutes}-minute screen-time limit.`,
+        meta: { limitMinutes: after.limitMinutes },
+      });
+    }
+    const guardian = await User.findById(user.parentalProfile.guardianId)
+      .select("firstName lastName")
+      .lean();
+    res.json({ success: true, ...childStatus(fresh, guardian) });
+  } catch (err) {
+    console.error("[parental/usage]", err);
+    res.status(500).json({ success: false, message: "Couldn't record screen time" });
+  }
+});
+
+// ==========================================================
+// ✉️ PENDING INVITES
+// ==========================================================
+
+/** POST /api/v1/parental/invites/:id/resend — a fresh code, same details. */
+router.post("/invites/:id/resend", protect, async (req, res) => {
+  try {
+    const invite = await ChildInvite.findOne({
+      _id: req.params.id,
+      guardianId: req.user._id,
+      consumedAt: null,
+    });
+    if (!invite) {
+      return res.status(404).json({
+        success: false,
+        message: "That invite has expired. Add the child again to send a new code.",
+      });
+    }
+    const otp = sixDigitOtp();
+    invite.otp = await bcrypt.hash(otp, 10);
+    invite.attempts = 0;
+    invite.expiresAt = new Date(Date.now() + OTP_TTL_MS);
+    await invite.save();
+
+    const parentName =
+      [req.user.firstName, req.user.lastName].filter(Boolean).join(" ") || "Your parent";
+    await sendEmail({
+      to: invite.email,
+      subject: "Your new Kokohor verification code",
+      purpose: "verification",
+      text: `${parentName} sent you a new Kokohor code: ${otp}. It expires in 15 minutes.`,
+      html: `
+        <div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px">
+          <h2 style="color:#92400E;margin:0 0 8px">Your new Kokohor code</h2>
+          <p style="color:#444;font-size:15px;line-height:22px">
+            ${parentName} sent you a new code. In the Kokohor app, tap
+            "Invited by a parent? Use your invite code" and enter it.
+          </p>
+          <div style="background:#FFFBEB;border:1px solid #EAB308;border-radius:12px;
+                      padding:18px;text-align:center;margin:20px 0">
+            <span style="font-size:30px;letter-spacing:8px;font-weight:bold;color:#92400E">${otp}</span>
+          </div>
+          <p style="color:#777;font-size:13px">This code expires in 15 minutes.</p>
+        </div>`,
+    });
+
+    res.json({ success: true, message: `New code sent to ${invite.email}.` });
+  } catch (err) {
+    console.error("[parental/invite resend]", err);
+    res.status(500).json({ success: false, message: "Couldn't resend the code" });
+  }
+});
+
+/** DELETE /api/v1/parental/invites/:id — cancel an invite that hasn't been used. */
+router.delete("/invites/:id", protect, async (req, res) => {
+  try {
+    const result = await ChildInvite.deleteOne({
+      _id: req.params.id,
+      guardianId: req.user._id,
+      consumedAt: null,
+    });
+    if (!result.deletedCount) {
+      return res.status(404).json({ success: false, message: "That invite no longer exists." });
+    }
+    res.json({ success: true, message: "Invite cancelled." });
+  } catch (err) {
+    console.error("[parental/invite cancel]", err);
+    res.status(500).json({ success: false, message: "Couldn't cancel the invite" });
+  }
+});
+
+/**
+ * POST /api/v1/parental/children/:childId/release  { pin }
+ * The parent stops managing the account: every restriction is lifted and the
+ * account becomes independent, exactly as it would at 18. PIN-gated.
+ */
+router.post("/children/:childId/release", protect, async (req, res) => {
+  try {
+    if (!(await checkParentPin(req))) {
+      return res
+        .status(401)
+        .json({ success: false, needsPin: true, message: "Enter your parental PIN to continue." });
+    }
+    const { child, error } = await loadOwnChild(req, req.params.childId);
+    if (error) return res.status(error.status).json({ success: false, message: error.message });
+
+    const guardianId = child.parentalProfile.guardianId;
+    child.parentalProfile.guardianId = null;
+    child.parentalProfile.isMinor = false;
+    child.parentalProfile.graduatedAt = new Date();
+    child.parentalProfile.restrictions = {
+      blockStrangerMessages: false,
+      blockStrangerCalls: false,
+      inviteOnlyGroups: false,
+      quietHours: { enabled: false, startMinute: 21 * 60, endMinute: 7 * 60 },
+      dailyScreenMinutes: 0,
+    };
+    child.markModified("parentalProfile");
+    await child.save();
+    await User.updateOne({ _id: guardianId }, { $pull: { managedChildren: child._id } });
+
+    await logParentalEvent({
+      childId: child._id,
+      guardianId,
+      type: "released_by_parent",
+      summary: "Parent turned off parental controls; the account is now independent.",
+    });
+    try {
+      const { sendPushNotificationToUser } = require("../../utils/notifyUser");
+      sendPushNotificationToUser(String(child._id), {
+        title: "Parental controls turned off",
+        body: "Your parent has turned off parental controls on your account.",
+        data: { type: "parental_released" },
+      }).catch(() => {});
+    } catch {}
+
+    res.json({ success: true, message: "Parental controls turned off for this account." });
+  } catch (err) {
+    console.error("[parental/release]", err);
+    res.status(500).json({ success: false, message: "Couldn't turn off parental controls" });
   }
 });
 
