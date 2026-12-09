@@ -544,6 +544,46 @@ router.get("/:id", protect, async (req, res) => {
 // ==========================================
 // 🔑 VERIFY PASSCODE & HANDLE FAILED ATTEMPTS
 // ==========================================
+/**
+ * PATCH /users/notes-lock  { enabled, passcode }
+ * Turns the passcode lock on Personal Notes on or off. Turning it OFF needs
+ * the current passcode, so someone holding an unlocked phone can't quietly
+ * remove it. Safety Net keeps its lock either way.
+ */
+router.patch("/notes-lock", protect, async (req, res) => {
+  try {
+    const enabled = req.body?.enabled !== false;
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    if (!enabled && user.passcode) {
+      if (user.passcodeLockedUntil && new Date() < user.passcodeLockedUntil) {
+        return res.status(429).json({
+          success: false,
+          message: "Too many wrong attempts. Try again later.",
+        });
+      }
+      const ok = await bcrypt.compare(String(req.body?.passcode || ""), user.passcode);
+      if (!ok) {
+        return res.status(401).json({ success: false, message: "That passcode isn't right." });
+      }
+    }
+
+    user.notesLockEnabled = enabled;
+    await user.save();
+    res.json({
+      success: true,
+      notesLockEnabled: enabled,
+      message: enabled
+        ? "Notes will ask for your passcode."
+        : "Notes no longer ask for your passcode. Safety Net still does.",
+    });
+  } catch (err) {
+    console.error("[users/notes-lock]", err);
+    res.status(500).json({ success: false, message: "Couldn't update the Notes lock" });
+  }
+});
+
 router.post("/verify-passcode", protect, async (req, res) => {
   console.log(
     "🔐 [POST /verify-passcode] Verification request received for user ID:",
