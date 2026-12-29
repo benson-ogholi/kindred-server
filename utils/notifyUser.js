@@ -2,6 +2,7 @@
 const { Expo } = require("expo-server-sdk");
 const User = require("../models/kokohor/User");
 const { isMutedFor } = require("./kokohor/moderation");
+const { sendWebPush } = require("../services/kokohor/webPush");
 
 const expo = new Expo();
 
@@ -37,6 +38,8 @@ const sendPushNotificationToUser = async (userId, messageData) => {
       console.log(`Push to ${userId} skipped: sender/family is blocked or snoozed`);
       return;
     }
+
+    sendWebPush(userId, { title, body, data: { router, ...data } });
 
     const pushToken = user.expoPushToken;
 

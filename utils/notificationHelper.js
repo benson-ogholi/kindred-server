@@ -5,6 +5,8 @@ const Family = require("../models/kokohor/Family");
 const { isMutedFor } = require("./kokohor/moderation");
 
 // Initialize Expo SDK
+const { sendWebPush } = require("../services/kokohor/webPush");
+
 const expo = new Expo();
 
 /**
@@ -34,6 +36,8 @@ async function sendPushNotificationToUser(userId, messageData) {
         `🚫 Push skipped for ${userName}: Push notifications disabled in preferences`
       );
     }
+
+    sendWebPush(userId, { title, body, data: { router, ...data } });
 
     if (!user.expoPushToken) {
       return console.log(

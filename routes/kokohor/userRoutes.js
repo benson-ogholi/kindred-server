@@ -3,6 +3,7 @@ const router = express.Router();
 const bcrypt = require("bcryptjs"); // Still required for hashing passcodes
 const User = require("../../models/kokohor/User");
 const { protect } = require("../../middlewares/kokohor/authMiddleware");
+const webPush = require("../../services/kokohor/webPush");
 const { uploadToBackblaze } = require("../../utils/uploadToBackblaze");
 const multer = require("multer");
 const upload = multer({ storage: multer.memoryStorage() });
@@ -796,6 +797,37 @@ router.post("/verify-passcode", protect, async (req, res) => {
   } catch (error) {
     console.error("🔥 [POST /verify-passcode] Error:", error);
     return res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// Browser notifications (services/kokohor/webPush.js).
+router.get("/web-push/key", protect, async (req, res) => {
+  try {
+    res.json({ success: true, publicKey: await webPush.getPublicKey() });
+  } catch (error) {
+    console.error("[GET /web-push/key]", error.message);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+router.post("/web-push", protect, async (req, res) => {
+  try {
+    const saved = await webPush.subscribe(req.user._id, req.body?.subscription);
+    if (!saved) return res.status(400).json({ success: false, message: "Invalid subscription" });
+    res.json({ success: true });
+  } catch (error) {
+    console.error("[POST /web-push]", error.message);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+router.delete("/web-push", protect, async (req, res) => {
+  try {
+    await webPush.unsubscribe(req.user._id, req.body?.endpoint);
+    res.json({ success: true });
+  } catch (error) {
+    console.error("[DELETE /web-push]", error.message);
+    res.status(500).json({ success: false, message: "Server error" });
   }
 });
 

@@ -1,6 +1,7 @@
 const { Expo } = require("expo-server-sdk");
 const User = require("../../models/kokohor/User");
 const voipPush = require("./voipPush");
+const { sendWebPush } = require("./webPush");
 
 const expo = new Expo();
 
@@ -57,6 +58,7 @@ async function sendToUser(userId, { title, body, data = {}, priority = "high", c
   const user = await User.findById(userId).select("expoPushToken notificationPreferences").lean();
   if (!user) return;
   if (user.notificationPreferences?.push?.enabled === false) return;
+  sendWebPush(userId, { title, body, data });
   if (!user.expoPushToken || !Expo.isExpoPushToken(user.expoPushToken)) return;
 
   return _deliver({
@@ -83,6 +85,19 @@ async function sendCallRingingPush(userId, data = {}, ttlSeconds = 40) {
     .select("expoPushToken pushPlatform voipPushToken")
     .lean();
   if (!user) return;
+
+  // Browsers must show something for every push, so a cancelled call replaces
+  // the ringing notification instead of removing it (public/sw.js in the app).
+  const isVideoCall = data.callType === "video";
+  sendWebPush(userId, {
+    title: data.type === "call_cancelled" ? "Call ended" : isVideoCall ? "Incoming video call" : "Incoming call",
+    body:
+      data.type === "call_cancelled"
+        ? data.callerName || ""
+        : `${data.callerName || "Someone"} is calling you on Kokohor`,
+    data,
+    ttl: ttlSeconds,
+  });
 
   // iOS, real ringing: a VoIP push is the only thing iOS delivers to a
   // closed or locked app, and the app turns it into the CallKit call screen
@@ -178,12 +193,15 @@ async function sendGroupCallRingingPush(userIds, callPayload) {
   await Promise.all(
     userIds.map(async (id) => {
       try {
+        const title = `📞 ${callerName} is calling`;
+        const body = `Group call in ${familyName} — tap to join`;
+        sendWebPush(id, { title, body, data, ttl: 45 });
         const user = await User.findById(id).select("expoPushToken").lean();
         if (!user?.expoPushToken || !Expo.isExpoPushToken(user.expoPushToken)) return;
         await _deliver({
           to: user.expoPushToken,
-          title: `📞 ${callerName} is calling`,
-          body: `Group call in ${familyName} — tap to join`,
+          title,
+          body,
           sound: "default",
           data,
           priority: "high",
