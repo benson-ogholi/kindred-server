@@ -265,7 +265,7 @@ function formatNews(item) {
   if (item.summary) parts.push(excerpt(item.summary));
   parts.push(`Read the full story: ${item.link}`);
   parts.push("#NigeriaNews");
-  parts.push(`— Kokohor News · headline from ${item.source} · automated post.`);
+  parts.push(`Kokohor Bot · Headline from ${item.source}`);
   return parts.join("\n\n");
 }
 

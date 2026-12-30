@@ -246,7 +246,7 @@ exports.create = async (req, res) => {
         clientTempId: String(clientTempId),
       }).populate(
         "author",
-        "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"
+        "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot"
       );
       if (existing) {
         // Same envelope as the 201 below (`{ content }`) — the client reads
@@ -276,7 +276,7 @@ exports.create = async (req, res) => {
       clientTempId: clientTempId ? String(clientTempId) : null,
     });
 
-    await content.populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
+    await content.populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot");
 
     broadcast(req, "kokohor:feed:created", content);
 
@@ -367,7 +367,7 @@ exports.create = async (req, res) => {
           clientTempId: String(req.body.clientTempId),
         }).populate(
           "author",
-          "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"
+          "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot"
         );
         if (existing) {
           return res.status(200).json({ content: existing, duplicate: true });
@@ -459,8 +459,8 @@ exports.getFeed = async (req, res) => {
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(Number(limit))
-        .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
-        .populate("originalAuthor", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
+        .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot")
+        .populate("originalAuthor", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot")
         // Comment authors were NOT populated here, only on the single-post
         // fetch — which is why a comment preview on the feed showed
         // "Someone" and a default avatar until you opened the post. Mongoose
@@ -468,7 +468,7 @@ exports.getFeed = async (req, res) => {
         // extra query per page rather than one per post.
         .populate(
           "comments.author",
-          "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"
+          "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot"
         ),
       UnifiedContent.countDocuments(filter),
     ]);
@@ -516,10 +516,10 @@ exports.getByHashtag = async (req, res) => {
         .sort({ createdAt: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
-        .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
+        .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot")
         .populate(
           "comments.author",
-          "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"
+          "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot"
         ),
       UnifiedContent.countDocuments(filter),
     ]);
@@ -545,12 +545,12 @@ exports.getPublicFeed = async (req, res) => {
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(Number(limit))
-      .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
+      .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot")
       // Same reason as the family feed above: without this, comment
       // previews render as "Someone" with a default avatar.
       .populate(
         "comments.author",
-        "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible"
+        "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot"
       );
 
     res.json({ items, page: Number(page), limit: Number(limit) });
@@ -563,8 +563,8 @@ exports.getPublicFeed = async (req, res) => {
 exports.getOne = async (req, res) => {
   try {
     const content = await UnifiedContent.findById(req.params.id)
-      .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible")
-      .populate("comments.author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
+      .populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot")
+      .populate("comments.author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot");
     if (!content) return res.status(404).json({ message: "Not found" });
 
     const allowed = await canViewContent(req.user._id, content);
@@ -712,7 +712,7 @@ exports.addComment = async (req, res) => {
 
     content.comments.push({ author: req.user._id, text, parent, mentions: mentionIds });
     await content.save();
-    await content.populate("comments.author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
+    await content.populate("comments.author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot");
 
     const comment = content.comments[content.comments.length - 1];
     broadcast(req, "kokohor:feed:comment", { contentId: content._id, comment });
@@ -871,7 +871,7 @@ exports.repost = async (req, res) => {
       originFamily: original.originFamily || original.family,
     });
 
-    await repost.populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible");
+    await repost.populate("author", "firstName lastName profilePicture avatarConfig verificationStatus verificationBadgeVisible isBot");
     broadcast(req, "kokohor:feed:created", repost);
 
     gamificationService

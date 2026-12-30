@@ -521,6 +521,7 @@ router.get("/:id", protect, async (req, res) => {
       profilePicture: user.profilePicture,
       avatarConfig: user.avatarConfig,
       isVerified: user.isVerified,
+      isBot: Boolean(user.isBot),
       ...(showContact && {
         email: user.email,
         phone: user.phone,

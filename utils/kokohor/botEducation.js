@@ -7,13 +7,14 @@
  *
  *   title:  <emoji> <Title>
  *   body:
- *   • point
- *   • point
- *   • point
+ *   opening sentence
  *
- *   Takeaway: <one action>
+ *   two or three more sentences, as a paragraph
  *
- *   — Kokohor Learning · <Category> · automated post. <disclaimer>
+ *   one action to try
+ *
+ *   #Hashtag
+ *   Kokohor Bot · <disclaimer>
  *
  * Two rules that matter:
  *
@@ -22,11 +23,11 @@
  *    footer says so on the post itself.
  *
  * 2. The footer is the attribution. A reader can always tell the post came
- *    from Kokohor's automated learning desk and not from a private person
+ *    from a Kokohor bot and not from a private person
  *    giving personal advice. `meta` carries the same facts for the client.
  */
 
-const ATTRIBUTION = "Kokohor Learning";
+const ATTRIBUTION = "Kokohor Bot";
 
 const CATEGORIES = {
   finance: {
@@ -610,16 +611,22 @@ function lessonTitle(categoryKey, lesson) {
   return `${CATEGORIES[categoryKey].emoji} ${lesson.title}`;
 }
 
+/** Points are joined into prose, so each one needs its own full stop. */
+const asSentence = (text) => (/[.!?…]["”')]*$/.test(text) ? text : `${text}.`);
+
 /** The post body. The title is stored separately and rendered above it. */
 function formatLesson(categoryKey, lesson) {
   const cat = CATEGORIES[categoryKey];
+  const [opening, ...rest] = lesson.points.map(asSentence);
   return [
-    ...lesson.points.map((p) => `• ${p}`),
+    opening,
     "",
-    `Takeaway: ${lesson.takeaway}`,
+    rest.join(" "),
     "",
-    `${cat.hashtag}`,
-    `— ${ATTRIBUTION} · ${cat.label} · automated post. ${cat.disclaimer}`,
+    asSentence(lesson.takeaway),
+    "",
+    cat.hashtag,
+    `${ATTRIBUTION} · ${cat.disclaimer}`,
   ].join("\n");
 }
 
@@ -642,8 +649,8 @@ ${lines.join("\n")}
 Each lesson must:
 - teach ONE practical idea an ordinary adult can act on this week;
 - have a clear title (max 60 characters, no emoji, no hashtag);
-- have exactly 3 points, each one plain sentence (max 140 characters), concrete and true;
-- end with a takeaway: one specific action (max 140 characters);
+- have exactly 3 points, each one plain sentence (max 140 characters), concrete and true; they are shown as one flowing paragraph, so make them read naturally one after another, not like a list;
+- end with a takeaway: one specific action (max 140 characters), phrased as a friendly suggestion;
 - use plain, warm Nigerian English and everyday local context (naira, market, school fees, extended family) where natural — no slang-heavy Pidgin, no caricature;
 - be general education only: no named products, companies, schemes, people or politicians; no promised returns or percentages; no crypto, betting or forex; no medicine names, doses, diagnoses or cure claims; no religious or political argument;
 - not repeat another lesson in this batch;
